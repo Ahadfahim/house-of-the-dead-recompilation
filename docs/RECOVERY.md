@@ -21,6 +21,8 @@ This does not establish Unity Editor import, scene execution, complete material/
 
 Only the core and selected menu content have been targeted so far. Missing-reference warnings and each run's actual included files must be checked before using an export. Full levels/audio/animations and runtime behavior remain later recovery milestones.
 
+An additional exploratory first-level bundle export produced 13 startup/audio/gameplay/graphics scenes, including Level_1_Gameplay. Its 224 unique missing CAB dependencies map to about 3.50 GB of additional bundles, so this is a partial research export, not a complete playable level. The validated menu working copy remains the editor-import target.
+
 ## Reproduce a core export
 
 ```powershell
@@ -53,6 +55,14 @@ The index reads recursive UnityFS bundle directory metadata only, validates size
 The user selected a new Unity installation and will handle account sign-in/activation. [Install-UnityEditor.ps1](../scripts/Install-UnityEditor.ps1) retrieves the exact 2020.3.6f1 Windows editor and WebGL module from Unity's release API (revision 338bb68529b2). It checks publisher MD5 metadata and valid Unity Authenticode signatures, records additional local SHA-256 hashes, and installs into the external toolkit. [Install-UnityHub.ps1](../scripts/Install-UnityHub.ps1) provides Hub 3.22.4 from its official versioned download, checked against the published SHA-512 and Unity signature. Activation is separate; no subscription is bought by either script. DownloadOnly stages verified installers without running them.
 
 Use the matching editor first to assess recovery before choosing a version upgrade or rendering migration. Next inspect editor import/compiler diagnostics, script GUID references, dependency resolution, shader placeholders, missing editor support for runtime packages, and a minimal scene. See [input inspection](INPUT_INSPECTION.md) for browser constraints.
+
+Once installation and account activation are ready, run the editor check against the prepared working copy:
+
+```powershell
+./scripts/Test-UnityEditorImport.ps1 -RecoveryRun '<external-toolkit>/recovered/<validated-run>'
+```
+
+It records a timestamped editor-import directory with Unity logs and a result record, checks compiler exit/error lines, and identifies common activation failures. Batch import compiles/imports the project without entering scene Play or building for the browser. It modifies only the prepared working copy and its generated Library/cache data, preserving raw exports. The Unity installer may enable the Windows NetFx3 prerequisite before the separate WebGL installer runs; do not start a second installer over an active setup process.
 
 ## Provenance
 
