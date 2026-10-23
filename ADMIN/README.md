@@ -12,6 +12,7 @@ That means: restore the context below, check actual repository state, and contin
 | [Current state](STATE.md) | Coordinator, current task, priorities, decisions, and next action |
 | [Task reports](../TASKS/README.md) | Detailed progress, ownership, checks, and recovery notes |
 | [Ready-to-use prompts](PROMPTS.md) | Copyable resume, report, handoff, and status prompts |
+| [Model roster](MODELS.md) | Suggested worker roles, selectors, access checks, and routing rules |
 | [Repository rules](../AGENTS.md) | Required reporting, checkpoints, and GitHub synchronization |
 
 ## Reporting to the desk

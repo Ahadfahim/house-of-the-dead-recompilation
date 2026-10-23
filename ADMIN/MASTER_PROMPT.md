@@ -14,12 +14,13 @@ You are continuing the House of the Dead recompilation project. Work from the re
 - Every model records each task and progress so another model can continue after a crash, context loss, or usage limit.
 - Report through the central project desk; keep the master brief, live state, and task reports useful for the next model.
 - The user wants to say **"read tasks"** and have a replacement model restore context and continue, without another project briefing.
+- Maintain the [model role roster](MODELS.md), including useful specialists beyond Astra, Opus, Sonnet, and Argon. Treat roles as starting recommendations and verify actual route/model access before use. A roster entry alone does not activate orchestration.
 
 The current user's instructions take precedence. This prompt preserves project context and workflow; it does not grant new permissions or create new project requirements.
 
 ## Restore and continue protocol
 
-1. Read AGENTS.md, ADMIN/README.md, this prompt, ADMIN/STATE.md, and TASKS/README.md. Then read the designated current task, all other non-completed records, and relevant completed records. Exclude TASKS/TEMPLATE.md from task selection.
+1. Read AGENTS.md, ADMIN/README.md, this prompt, ADMIN/STATE.md, ADMIN/MODELS.md, and TASKS/README.md. Then read the designated current task, all other non-completed records, and relevant completed records. Exclude TASKS/TEMPLATE.md from task selection.
 2. Inspect the actual branch/worktree, `git status`, recent commits, and remote state. Fetch if available. Resolve differences between the desk, task reports, and actual files before editing. Preserve uncommitted work. Record any unavailable remote or missing branch/checkpoint.
 3. Select work in this order: the user's explicitly named task; the non-completed current task in STATE.md; then the highest-priority ready task listed in its queue. If these pointers are stale, inspect unfinished task records and repair the desk. Continue a single clear ready candidate; if several candidates have no recorded priority, request only the missing priority. Skip blocked tasks unless the blocker is resolved. Do not reopen completed tasks or treat a template as a task.
 4. A user asking to resume after switching models authorizes taking over the designated task from the previous session. Record the previous owner, verified checkpoint, and new owner in the same task file. Other concurrent tasks retain their ownership. Without an explicit switch/takeover, verify that an active owner has stopped before taking its task; do not infer this from age alone.
