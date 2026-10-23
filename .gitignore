@@ -1,0 +1,32 @@
+# Local credentials and environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Build outputs
+/build/
+/out/
+/dist/
+/bin/
+/obj/
+/cmake-build-*/
+
+# Local caches and temporary files
+.cache/
+__pycache__/
+*.py[cod]
+node_modules/
+.venv/
+venv/
+*.log
+*.tmp
+
+# Local IDE and operating system files
+.vs/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
