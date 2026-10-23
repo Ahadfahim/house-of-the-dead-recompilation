@@ -1,16 +1,16 @@
 # Current project state
 
-- Updated (UTC): 2026-10-23T15:27:27Z
-- Coordinator: none active; next solo session becomes coordinator
+- Updated (UTC): 2026-10-23T15:29:17Z
+- Coordinator: Codex (current chat)
 - Project phase: repository setup and model continuity
-- Current task: none
-- Current task status: idle; all authorized tasks completed
+- Current task: [Backup procedure](../TASKS/20261023-backup-procedure.md)
+- Current task status: in_progress
 - Branch: main
-- Last verified checkpoint: 0cc512f (specialist model roster pushed)
+- Last verified checkpoint: 912f04a (Claude usage report pushed)
 
 ## Current objective and next action
 
-Project desk setup, orchestration assessment, and the proposed model roster are complete. On "read tasks", restore context and inspect for new unfinished tasks. If none exist, report idle and await the user's next project requirement. No orchestrator or game implementation has been started.
+Save a practical backup procedure and emergency prompt for replacement coordinators, then review and sync it. No automatic failover, worker launch, or game implementation is being started.
 
 ## Ready queue, in priority order
 
