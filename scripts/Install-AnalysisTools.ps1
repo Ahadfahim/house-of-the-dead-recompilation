@@ -10,7 +10,11 @@ foreach ($package in $lock.packages) {
     $archivePath = Join-Path (Join-Path $toolkitPath 'downloads') $package.archive
     if (-not (Test-Path -LiteralPath $archivePath)) {
         Write-Output "Downloading $($package.name) $($package.version)"
-        Invoke-WebRequest -Uri $package.url -OutFile $archivePath
+        $partialPath = $archivePath + '.partial'
+        & curl.exe --fail --location --retry 3 --silent --show-error --output $partialPath $package.url
+        if ($LASTEXITCODE -ne 0) { throw "Download failed: $($package.name). Partial download retained at $partialPath" }
+        if ((Get-FileHash -LiteralPath $partialPath -Algorithm $package.algorithm).Hash -ne $package.hash) { throw "Checksum mismatch: $partialPath. Refusing to extract or run." }
+        Move-Item -LiteralPath $partialPath -Destination $archivePath
     }
     $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm $package.algorithm).Hash
     if ($actualHash -ne $package.hash) { throw "Checksum mismatch: $archivePath. Refusing to extract or run." }

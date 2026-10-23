@@ -29,6 +29,34 @@
       "url": "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.5/BepInEx_win_x64_5.4.23.5.zip",
       "algorithm": "SHA256",
       "hash": "82f9878551030f54657792c0740d9d51a09500eeae1fba21106b0c441e6732c4"
+    },
+    {
+      "name": "Ghidra", "version": "12.2", "directory": "Ghidra-12.2",
+      "archive": "ghidra_12.2_PUBLIC_20261016.zip",
+      "url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip",
+      "algorithm": "SHA256",
+      "hash": "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
+    },
+    {
+      "name": "Eclipse Temurin JDK", "version": "25.0.4.1+1", "directory": "Temurin-25.0.4.1",
+      "archive": "OpenJDK25U-jdk_x64_windows_hotspot_25.0.4.1_1.zip",
+      "url": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.4.1%2B1/OpenJDK25U-jdk_x64_windows_hotspot_25.0.4.1_1.zip",
+      "algorithm": "SHA256",
+      "hash": "00c847d804f4a78e9f04f2683faf14fed898535b177b7fc704486cb0284e9283"
+    },
+    {
+      "name": "x64dbg", "version": "2026.05.27", "directory": "x64dbg-2026.05.27",
+      "archive": "x64dbg_snapshot_2026-05-27_12-11.zip",
+      "url": "https://github.com/x64dbg/x64dbg/releases/download/2026.05.27/snapshot_2026-05-27_12-11.zip",
+      "algorithm": "SHA256",
+      "hash": "d41966dfc5b435a372798245300ca0ab7bb8e48bdbf48512c6fb20fcca427697"
+    },
+    {
+      "name": "dnSpyEx Windows x64", "version": "6.6.0", "directory": "dnSpyEx-6.6.0",
+      "archive": "dnSpyEx-6.6.0-net-win64.zip",
+      "url": "https://github.com/dnSpyEx/dnSpy/releases/download/v6.6.0/dnSpy-net-win64.zip",
+      "algorithm": "SHA256",
+      "hash": "8ed48f165dc355e869f3a0037ad4f9216147f995a5ae0258b296eeef1f73aab0"
     }
   ]
 }

@@ -11,8 +11,12 @@ The local toolkit is at `C:/#Generals/game-porting-toolkit`, outside this source
 | ILSpy GUI | 11.1.0.9782, self-contained | Extracted portable desktop viewer; no GUI session has been opened |
 | AssetRipper | 2.0.0, Windows x64 | Unity content inspection/recovery; headless help/version checked |
 | BepInEx | 5.4.23.5, Mono x64 | Plugin loader and included Harmony components staged separately; not installed into a game |
+| Ghidra | 12.2 | Native disassembly/decompilation, scripting and headless analysis; direct Java launcher provided |
+| Eclipse Temurin JDK | 25.0.4.1+1, Windows x64 | Portable Java 25 required by this Ghidra release |
+| x64dbg / x32dbg | 2026.05.27 snapshot | Native Windows debuggers extracted; executable headers checked; no debugging session started |
+| dnSpyEx | 6.6.0, self-contained Windows x64 | .NET debugger/assembly editor extracted; executable header checked; no debugging session started |
 
-The four ZIPs are pinned in [analysis-tools.lock.json](../scripts/analysis-tools.lock.json). SHA-256 release-asset digests come from the publisher's GitHub release metadata; the SDK uses Microsoft's release-metadata SHA-512. Installation refuses checksum mismatches. No global PATH changes are made. This is an analysis/recovery setup, not a universal executable-to-browser converter.
+The eight ZIPs are pinned in [analysis-tools.lock.json](../scripts/analysis-tools.lock.json). SHA-256 release-asset digests come from publisher GitHub release metadata; Temurin's digest comes from the Adoptium API, and the .NET SDK uses Microsoft's release-metadata SHA-512. Installation refuses checksum mismatches. Downloads use a partial filename until verification succeeds. No global PATH changes are made. This is an analysis/recovery setup, not a universal executable-to-browser converter.
 
 ## Use
 
@@ -29,12 +33,29 @@ From this repository in PowerShell:
 ./scripts/Enter-Toolkit.ps1
 ilspycmd --version
 dotnet --version
+java --version
 
 # Recheck installed packages, tool versions, and reference commits.
 ./scripts/Verify-Toolkit.ps1
+
+# Verify Ghidra native import, analysis and decompilation using the JDK launcher.
+./scripts/Verify-Toolkit.ps1 -RunGhidraSmoke
+
+# Open the Ghidra desktop when needed (keeps this terminal occupied).
+./scripts/Invoke-Ghidra.ps1
 ```
 
 For the GUI, open `tools/ILSpy-11.1/ILSpy.exe` in the external toolkit. AssetRipper's entry is `tools/AssetRipper-2.0.0/AssetRipper.GUI.Free.exe`; `--headless --help` prints available flags without opening a browser. Do not launch installers/scripts from reference repositories merely to read their source.
+
+Ghidra's upstream batch launcher encountered a local cmd.exe AutoRun startup hook. [Invoke-Ghidra.ps1](../scripts/Invoke-Ghidra.ps1) calls the portable Java executable directly and reads the official LaunchSupport VM settings, avoiding the batch launcher. It supports `-Headless -GhidraArguments @('project-directory', 'project-name', ...)` and caps the Java heap at 2 GB. Settings/cache/temp live under the toolkit's ghidra-user/ directory.
+
+**Ghidra project directories must avoid `#`.** The toolkit's default path contains that character, so the native smoke project and logs go under `%LOCALAPPDATA%/GamePortingToolkit/ghidra-projects/`. Use that location for future Ghidra projects, or provide another compatible `-GhidraProjectRoot` to the verifier. The most recent smoke directory is recorded in manifests/verification.json. The JDK executable is imported statically for this check; it is not a game input.
+
+After activation, `x64dbg` opens the x64 debugger and `dnSpy` opens dnSpyEx. Their actual paths under tools/ are `x64dbg-2026.05.27/release/x64/x64dbg.exe` and `dnSpyEx-6.6.0/dnSpy.exe`; x32dbg is under the snapshot's release/x32/ folder. GUI launch/attachment and Unity-specific debugging have not been exercised. No shell integration or debugger registration is installed.
+
+## Choose a tool for the input
+
+Start with ILSpy for managed Mono assemblies and AssetRipper for Unity assets. dnSpyEx adds managed debugging/editing when needed; compatibility with the game's Mono runtime must be checked first. Use Ghidra for native libraries/plugins and x64dbg for live native debugging. If the user's build is IL2CPP, inspect its exact version before selecting metadata-recovery tools. None of these tools recreate an original Unity project or produce a browser build automatically.
 
 ## Downloaded reference sources
 
@@ -53,15 +74,18 @@ These are sparse code/documentation checkouts pinned in [reference-sources.lock.
 ## Verification performed
 
 - Source snapshots checked for excluded binary/asset file extensions and pinned commits recorded.
-- All four release archives verified against publisher digests before extraction.
+- All eight release archives verified against publisher digests before extraction.
 - SDK and ILSpyCmd version commands passed; AssetRipper headless help/version commands passed.
 - Compiled an independently created tiny test assembly with the local SDK and recovered its AddOne method using ILSpyCmd. Output is under the toolkit's smoke/ folder. This verifies the tool path, not compatibility with the user's game.
+- Verified Java 25, Ghidra application version and x64dbg/x32dbg/dnSpyEx executable headers. The optional Ghidra smoke imports the portable JDK's native java.exe, analyzes it, and requires successful function decompilation through [ToolkitSmoke.java](../scripts/ghidra/ToolkitSmoke.java). This checks Ghidra's actual native decompiler path without processing a game.
 - No game process was started, patched, or decompiled; BepInEx remains staged until the actual runtime, architecture, and game path are verified.
 
 ## Next steps and deferred components
 
 The user is providing game files. Inspect that local build first to verify the engine version, Mono versus IL2CPP, architecture, and dependency inventory. Public mod notes describe one Unity 2020.3.6f1 Mono/HDRP build; that is a lead rather than verification of the user's files.
 
-No exact generic recompilation plugin was found in the searched catalog. [N64Recomp](https://github.com/N64Recomp/N64Recomp) targets N64 binaries; it is not a recompiler for this Unity remake. IL2CPP recovery tools, Ghidra/JDK, Unity Editor/Web build support, and Emscripten are deferred until the actual input and port route require them. Dissonity is downloaded as reference source, not installed in a nonexistent Unity project. No account integrations or paid services were provisioned.
+No exact generic recompilation plugin was found in the searched catalog. [N64Recomp](https://github.com/N64Recomp/N64Recomp) targets N64 binaries; it is not a recompiler for this Unity remake. Ghidra/JDK and complementary debuggers are now installed at the user's request. IL2CPP recovery tools, Unity Editor/Web build support, and Emscripten remain deferred until the actual input and port route require them. Dissonity is downloaded as reference source, not installed in a nonexistent Unity project. No account integrations or paid services were provisioned.
 
 Official tool sources: [ILSpy](https://github.com/icsharpcode/ILSpy), [AssetRipper](https://github.com/AssetRipper/AssetRipper), [BepInEx](https://github.com/BepInEx/BepInEx), [Microsoft SDK installation documentation](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-install-script).
+
+Additional official sources: [Ghidra 12.2 and its Java 25 requirement](https://github.com/NationalSecurityAgency/ghidra/tree/Ghidra_12.2_build), [Temurin archive verification](https://adoptium.net/installation/archives/), [x64dbg](https://github.com/x64dbg/x64dbg), [dnSpyEx](https://github.com/dnSpyEx/dnSpy).
