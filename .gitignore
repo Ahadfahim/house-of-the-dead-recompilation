@@ -30,3 +30,7 @@ venv/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Personal orchestration lives outside this source repository
+/ADMIN/
+/TASKS/
