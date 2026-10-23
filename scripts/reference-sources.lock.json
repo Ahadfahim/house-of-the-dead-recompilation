@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "references": [
+    {"repository":"argonlefou/HotdRemake_ArcadePlugin","commit":"3c899c855a4de988335e7644de6416a36e3d9110"},
+    {"repository":"VR-Stereo-Hub/hotd-remake-vr","commit":"3d1b7d1fe70ed601f79a71f5255f9fd7393b1431"},
+    {"repository":"saul/hotd2-decomp","commit":"9d606c6c300331a045f1749971570e2730532830"},
+    {"repository":"GitFist/hotd2-re","commit":"fdfd9f8bebfddd36b583457d8c0ba7d7b2751d4a"},
+    {"repository":"Furnyr/Dissonity","commit":"1fb4a32a81a624131c41c1d72c342acb000c4653"},
+    {"repository":"discord/embedded-app-sdk-examples","commit":"14d63999e2c9e4f13af56aae9105d8d6c1fc44c3"},
+    {"repository":"tuglaw/hotdr-ost-mod","commit":"18f575a54312a704611168360cf8bd21ad3d4a6c"}
+  ]
+}

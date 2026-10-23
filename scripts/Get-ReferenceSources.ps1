@@ -6,15 +6,7 @@ if ($toolkitPath -eq $projectPath -or $toolkitPath.StartsWith($projectPath + '\'
     throw 'Keep the external toolkit outside the project source repository.'
 }
 New-Item -ItemType Directory -Path (Join-Path $toolkitPath 'references'),(Join-Path $toolkitPath 'manifests') -Force | Out-Null
-$repositories = @(
-    'argonlefou/HotdRemake_ArcadePlugin',
-    'VR-Stereo-Hub/hotd-remake-vr',
-    'saul/hotd2-decomp',
-    'GitFist/hotd2-re',
-    'Furnyr/Dissonity',
-    'discord/embedded-app-sdk-examples',
-    'tuglaw/hotdr-ost-mod'
-)
+$references = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'reference-sources.lock.json') -Raw | ConvertFrom-Json).references
 # Code/documentation snapshots, deliberately excluding binaries and game data.
 $patterns = @(
     '*.md','*.txt','*.cs','*.csproj','*.props','*.targets','*.sln','*.slnx',
@@ -26,24 +18,32 @@ $patterns = @(
     '!/game/**','!/scenes/**','!/original/**','!/remaster-2x/**'
 )
 $records = @()
-foreach ($repository in $repositories) {
+foreach ($referencePin in $references) {
+    $repository = $referencePin.repository
     $slug = $repository.Replace('/','--')
     $destination = Join-Path (Join-Path $toolkitPath 'references') $slug
     if (Test-Path -LiteralPath $destination) {
         if (-not (Test-Path -LiteralPath (Join-Path $destination '.git'))) { throw "Existing non-Git target: $destination" }
         $existingRemote = git -C $destination remote get-url origin
         if ($LASTEXITCODE -ne 0 -or $existingRemote -ne "https://github.com/$repository.git") { throw "Unexpected existing checkout: $destination" }
+        $existingCommit = git -C $destination rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $existingCommit -ne $referencePin.commit) { throw "Existing reference differs from lock; preserve and inspect it: $repository" }
         Write-Output "Keeping existing pinned reference: $repository"
     } else {
         Write-Output "Downloading source reference: $repository"
         git clone --depth 1 --filter=blob:none --no-checkout "https://github.com/$repository.git" $destination
         if ($LASTEXITCODE -ne 0) { throw "Clone failed: $repository" }
+        $downloadedCommit = git -C $destination rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { throw "Cannot inspect cloned reference: $repository" }
+        if ($downloadedCommit -ne $referencePin.commit) {
+            git -C $destination fetch --depth 1 origin $referencePin.commit
+            if ($LASTEXITCODE -ne 0) { throw "Cannot fetch locked commit: $repository" }
+        }
         git -C $destination sparse-checkout init --no-cone
         if ($LASTEXITCODE -ne 0) { throw "Sparse checkout init failed: $repository" }
         $patterns | git -C $destination sparse-checkout set --no-cone --stdin
         if ($LASTEXITCODE -ne 0) { throw "Sparse patterns failed: $repository" }
-        $commit = git -C $destination rev-parse HEAD
-        git -C $destination checkout --detach $commit
+        git -C $destination checkout --detach $referencePin.commit
         if ($LASTEXITCODE -ne 0) { throw "Source checkout failed: $repository" }
     }
     $headCommit = git -C $destination rev-parse HEAD
