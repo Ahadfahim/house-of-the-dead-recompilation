@@ -33,3 +33,12 @@
 ## Completion summary
 
 <Fill in when completed: delivered outcome, acceptance criteria results, and any follow-up work.>
+
+## Admin report
+
+- Status and owner: <current status; model/session>
+- Delivered: <what changed or was learned since the last report>
+- Checkpoint and sync: <last verified commit; pushed/local-only; validation summary>
+- Next action: <exact executable step, or idle if completed>
+- User input needed: <specific decision/blocker, or none>
+- Coordinator update: <STATE.md updated for lifecycle changes, or worker report awaiting coordinator review>

@@ -2,6 +2,8 @@
 
 Every model records its tasks here. Read [the repository instructions](../AGENTS.md) first. These files travel with the Git repository, so progress is available to models working in other sessions or checkouts after it is pushed.
 
+**Saying "read tasks" means restore and continue**, following the [project desk](../ADMIN/README.md) and [master prompt](../ADMIN/MASTER_PROMPT.md). The coordinator records the selected task and priorities in [ADMIN/STATE.md](../ADMIN/STATE.md). Each model reports progress in its task file's `Admin report` section.
+
 ## Find or start work
 
 1. Read records whose status is `planned`, `in_progress`, `blocked`, or `handoff`, plus completed records relevant to your task. Each record lists its owner and files in scope.
@@ -9,7 +11,7 @@ Every model records its tasks here. Read [the repository instructions](../AGENTS
 3. For a new task, copy [TEMPLATE.md](TEMPLATE.md) to `YYYYMMDD-short-description.md`. Add a suffix if that filename already exists. Replace all placeholders and push the initial record before implementation.
 4. Update and push progress following AGENTS.md. Keep completed records for future reference.
 
-Each task has its own file to reduce conflicts between workers. This directory is the task index; a separate shared status file is not needed.
+Each task has its own file to reduce conflicts between workers. This directory holds detailed reports; the coordinator's central overview in ADMIN/STATE.md links the current task and ready queue. Update both at lifecycle changes, without duplicating detailed progress in the overview. Exclude TEMPLATE.md and README.md when finding actual tasks.
 
 ## Recovery checklist
 
