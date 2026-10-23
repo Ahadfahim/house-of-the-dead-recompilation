@@ -1,0 +1,26 @@
+{
+  "name": "@hod1/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Discord Activity backend: OAuth token exchange, instance admission, WebSocket rooms, host-to-guest media relay.",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node build.mjs",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@hod1/shared": "*",
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^20.19.0",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.25.10",
+    "tsx": "^4.20.6"
+  }
+}

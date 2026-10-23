@@ -1,0 +1,251 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  CloseCode,
+  MessageType,
+  decodeInput,
+  decodeMessage,
+  encodeInput,
+  encodeMessage,
+  isRolePayload,
+  isRosterPayload,
+  isVideoConfigPayload,
+  type RolePayload,
+  type RosterPayload,
+} from '@hod1/shared';
+import { loadConfig } from '../src/config';
+import { silentLogger } from '../src/logger';
+import { startServer, type RunningServer } from '../src/server';
+import { AUDIO_CONFIG, TestClient, VIDEO_CONFIG, audioChunk, expectRejected, videoChunk } from './helpers';
+import { encodeJsonMessage } from '@hod1/shared';
+
+/**
+ * End-to-end through real sockets: the server runs in DEV mode (mock identities from
+ * query params, loopback only) and a host plus guests connect with the ws library.
+ */
+describe('DEV mode end-to-end relay', () => {
+  let server: RunningServer;
+  const clients: TestClient[] = [];
+  const url = (user: string, instance = 'room-1', name = user): string =>
+    `ws://127.0.0.1:${server.port}/ws?devUser=${user}&devName=${name}&instanceId=${instance}`;
+
+  async function join(user: string, hasRuntime: boolean, instance = 'room-1', label?: string): Promise<TestClient> {
+    const client = await TestClient.connect(url(user, instance));
+    clients.push(client);
+    client.hello(hasRuntime, label);
+    await client.waitForType(MessageType.Role);
+    return client;
+  }
+  const role = (c: TestClient, nth = 1): RolePayload => {
+    const payload = c.json(c.ofType(MessageType.Role)[nth - 1]!);
+    expect(isRolePayload(payload)).toBe(true);
+    return payload as RolePayload;
+  };
+  const lastRoster = (c: TestClient): RosterPayload => {
+    const payload = c.json(c.ofType(MessageType.Roster).at(-1)!);
+    expect(isRosterPayload(payload)).toBe(true);
+    return payload as RosterPayload;
+  };
+
+  beforeEach(async () => {
+    server = await startServer(loadConfig({ HOD1_DEV: '1', PORT: '0' }), { logger: silentLogger });
+  });
+  afterEach(async () => {
+    for (const c of clients.splice(0)) c.close();
+    await server.close();
+  });
+
+  it('runs the server on loopback only in dev mode', () => {
+    expect(server.host).toBe('127.0.0.1');
+  });
+
+  it('relays host media to guest and spectators and guest input to the host with the server-assigned slot', async () => {
+    const host = await join('alice', true, 'room-1', 'TEST FIXTURE');
+    expect(role(host)).toMatchObject({ role: 'host', slot: 1, userId: 'alice', hostUserId: 'alice' });
+
+    const guest = await join('bob', false);
+    expect(role(guest)).toMatchObject({ role: 'guest', slot: 2, userId: 'bob', hostUserId: 'alice' });
+
+    // The host learns about the guest and is asked for a keyframe so the guest can start decoding.
+    await host.waitForType(MessageType.KeyframeRequest);
+    await host.waitUntil(() => lastRoster(host).members.length === 2);
+    expect(lastRoster(host).members.map((m) => [m.userId, m.slot, m.hasRuntime])).toEqual([
+      ['alice', 1, true],
+      ['bob', 2, false],
+    ]);
+    expect(lastRoster(host).members[0]!.runtimeLabel).toBe('TEST FIXTURE');
+
+    // --- host -> guest media, byte-identical and in order -------------------------------
+    const sent = [
+      encodeJsonMessage(MessageType.VideoConfig, VIDEO_CONFIG, { seq: 1 }),
+      encodeJsonMessage(MessageType.AudioConfig, AUDIO_CONFIG, { seq: 1 }),
+      videoChunk(1, true, 500),
+      audioChunk(1),
+      videoChunk(2, false, 120),
+      audioChunk(2),
+      videoChunk(3, false, 120),
+    ];
+    for (const frame of sent) host.send(frame);
+    await guest.waitUntil(() => guest.ofType(MessageType.VideoChunk).length === 3 && guest.ofType(MessageType.AudioChunk).length === 2);
+
+    const mediaTypes: number[] = [
+      MessageType.VideoConfig,
+      MessageType.AudioConfig,
+      MessageType.VideoChunk,
+      MessageType.AudioChunk,
+    ];
+    const relayed = guest.received.filter((r) => mediaTypes.includes(r.message.type));
+    expect(relayed.map((r) => Buffer.from(r.frame).toString('hex'))).toEqual(
+      sent.map((f) => Buffer.from(f).toString('hex')),
+    );
+    expect(isVideoConfigPayload(guest.json(guest.ofType(MessageType.VideoConfig)[0]!))).toBe(true);
+    expect(guest.ofType(MessageType.VideoChunk).map((r) => r.message.seq)).toEqual([1, 2, 3]);
+    expect(guest.ofType(MessageType.VideoChunk)[0]!.message.flags & 1).toBe(1);
+    // Host media never echoes back to the host.
+    expect(host.ofType(MessageType.VideoChunk)).toHaveLength(0);
+
+    // --- a late spectator gets the cached configs and a keyframe request goes to the host ---
+    const keyframeRequests = host.ofType(MessageType.KeyframeRequest).length;
+    await new Promise((r) => setTimeout(r, 120)); // clear the server-side request throttle
+    const spectator = await join('carol', false);
+    expect(role(spectator)).toMatchObject({ role: 'spectator', slot: 0 });
+    await spectator.waitForType(MessageType.VideoConfig);
+    await spectator.waitForType(MessageType.AudioConfig);
+    await host.waitUntil(() => host.ofType(MessageType.KeyframeRequest).length > keyframeRequests);
+    host.send(videoChunk(4, true, 300));
+    await spectator.waitForType(MessageType.VideoChunk);
+    expect(spectator.ofType(MessageType.VideoChunk)[0]!.message.seq).toBe(4);
+
+    // --- guest -> host input: slot is stamped by the server, never trusted -------------
+    const input = { aimX: 1234, aimY: 54321, trigger: true, reload: false, start: false };
+    guest.send(encodeInput(input, { seq: 77, timestamp: 4242, edges: 0b001, slot: 1 })); // claims slot 1
+    const received = await host.waitForType(MessageType.Input);
+    expect(received.message.seq).toBe(77);
+    expect(received.message.timestamp).toBe(4242);
+    expect(decodeInput(received.message)).toEqual({ ...input, slot: 2, edges: 0b001 });
+
+    // Spectator input is dropped; guest input only ever reaches the host.
+    spectator.send(encodeInput(input, { seq: 1, timestamp: 1, edges: 1, slot: 2 }));
+    guest.send(encodeInput({ ...input, trigger: false }, { seq: 78, timestamp: 4300, edges: 0b001 }));
+    await host.waitUntil(() => host.ofType(MessageType.Input).length === 2);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(host.ofType(MessageType.Input).map((r) => r.message.seq)).toEqual([77, 78]);
+    expect(guest.ofType(MessageType.Input)).toHaveLength(0);
+    expect(spectator.ofType(MessageType.Input)).toHaveLength(0);
+
+    // --- non-hosts cannot inject media ------------------------------------------------
+    guest.send(videoChunk(99, true));
+    await guest.waitForType(MessageType.Error);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spectator.ofType(MessageType.VideoChunk).map((r) => r.message.seq)).toEqual([4]);
+    expect(host.ofType(MessageType.VideoChunk)).toHaveLength(0);
+  });
+
+  it('answers ping with pong, echoing seq and timestamp', async () => {
+    const guest = await join('bob', false);
+    guest.send(encodeMessage({ type: MessageType.Ping, seq: 9, timestamp: 123456 }));
+    const pong = await guest.waitForType(MessageType.Pong);
+    expect(pong.message).toMatchObject({ seq: 9, timestamp: 123456 });
+  });
+
+  it('re-elects a host with a runtime when the host leaves, keeping the guest in slot 2', async () => {
+    const alice = await join('alice', true);
+    const bob = await join('bob', false);
+    const dave = await join('dave', true); // second runtime holder: spectator while alice hosts
+    expect(role(dave)).toMatchObject({ role: 'spectator', slot: 0 });
+
+    alice.send(encodeJsonMessage(MessageType.VideoConfig, VIDEO_CONFIG));
+    await bob.waitForType(MessageType.VideoConfig);
+
+    alice.close();
+    await dave.waitUntil(() => dave.ofType(MessageType.Role).length === 2);
+    expect(role(dave, 2)).toMatchObject({ role: 'host', slot: 1, hostUserId: 'dave' });
+    await bob.waitUntil(() => lastRoster(bob).hostUserId === 'dave');
+    expect(lastRoster(bob).members.map((m) => [m.userId, m.role, m.slot])).toEqual([
+      ['bob', 'guest', 2],
+      ['dave', 'host', 1],
+    ]);
+    // The new host is asked for a keyframe, and bob does not see alice's stale config again.
+    await dave.waitForType(MessageType.KeyframeRequest);
+
+    // Media now flows from dave; alice's cached config was discarded.
+    dave.send(encodeJsonMessage(MessageType.VideoConfig, { ...VIDEO_CONFIG, width: 320 }));
+    dave.send(videoChunk(1, true));
+    await bob.waitUntil(() => bob.ofType(MessageType.VideoChunk).length === 1);
+    const configs = bob.ofType(MessageType.VideoConfig).map((r) => (bob.json(r) as { width: number }).width);
+    expect(configs).toEqual([640, 320]);
+
+    // Input now goes to the new host.
+    bob.send(encodeInput({ aimX: 5, aimY: 6, trigger: false, reload: true, start: false }, { seq: 1, timestamp: 1, edges: 2 }));
+    const input = await dave.waitForType(MessageType.Input);
+    expect(decodeInput(input.message)).toMatchObject({ slot: 2, reload: true, aimX: 5, aimY: 6 });
+  });
+
+  it('keeps instances isolated from each other', async () => {
+    const a = await join('alice', true, 'room-a');
+    const b = await join('bob', true, 'room-b');
+    expect(role(a)).toMatchObject({ role: 'host', slot: 1 });
+    expect(role(b)).toMatchObject({ role: 'host', slot: 1 });
+    a.send(videoChunk(1, true));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(b.ofType(MessageType.VideoChunk)).toHaveLength(0);
+    expect(server.hub.stats().rooms).toBe(2);
+  });
+
+  it('replaces an older connection of the same user and cleans rooms up when everyone leaves', async () => {
+    const first = await join('alice', true);
+    const second = await join('alice', true);
+    const closed = await first.waitForClose();
+    expect(closed.code).toBe(CloseCode.Replaced);
+    expect(role(second)).toMatchObject({ role: 'host', slot: 1 });
+    expect(server.hub.roomFor('room-1')?.size).toBe(1);
+
+    second.close();
+    await first.waitUntil(() => server.hub.stats().rooms === 0, 3000, 'room cleanup');
+    expect(server.hub.stats()).toEqual({ rooms: 0, clients: 0 });
+  });
+
+  it('rejects malformed frames, bad hellos, and unknown dev identities', async () => {
+    const garbage = await TestClient.connect(url('mallory'));
+    clients.push(garbage);
+    garbage.send(new Uint8Array([1, 2, 3]));
+    expect((await garbage.waitForClose()).code).toBe(CloseCode.BadMessage);
+
+    const wrongProtocol = await TestClient.connect(url('eve'));
+    clients.push(wrongProtocol);
+    wrongProtocol.send(encodeJsonMessage(MessageType.Hello, { protocol: 99, hasRuntime: true }));
+    expect((await wrongProtocol.waitForClose()).code).toBe(CloseCode.BadMessage);
+
+    expect((await expectRejected(`ws://127.0.0.1:${server.port}/ws?devUser=bad%20name!`)).status).toBe(400);
+    expect((await expectRejected(`ws://127.0.0.1:${server.port}/ws`)).status).toBe(401);
+    expect((await expectRejected(`ws://127.0.0.1:${server.port}/nope?devUser=x`)).status).toBe(404);
+  });
+
+  it('closes sockets that never say hello', async () => {
+    await server.close();
+    server = await startServer({ ...loadConfig({ HOD1_DEV: '1', PORT: '0' }), helloTimeoutMs: 100 }, { logger: silentLogger });
+    const idle = await TestClient.connect(url('idle'));
+    clients.push(idle);
+    expect((await idle.waitForClose()).code).toBe(CloseCode.HelloTimeout);
+  });
+
+  it('serves a health endpoint and the dev flag in /api/config', async () => {
+    const health = await fetch(`http://127.0.0.1:${server.port}/healthz`);
+    expect(await health.json()).toEqual({ ok: true });
+    const cfg = (await (await fetch(`http://127.0.0.1:${server.port}/api/config`)).json()) as { dev: boolean };
+    expect(cfg.dev).toBe(true);
+    // Without Discord credentials the Discord-backed endpoints are unavailable, not open.
+    const token = await fetch(`http://127.0.0.1:${server.port}/api/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'x' }),
+    });
+    expect(token.status).toBe(503);
+  });
+
+  it('decodes every frame the server sends with the shared protocol', async () => {
+    const host = await join('alice', true);
+    await join('bob', false);
+    await host.waitUntil(() => host.ofType(MessageType.Roster).length >= 2);
+    for (const r of host.received) expect(() => decodeMessage(r.frame)).not.toThrow();
+  });
+});

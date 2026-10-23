@@ -1,0 +1,14 @@
+{
+  "name": "@hod1/shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Binary wire protocol shared by the Activity client and room server.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json"
+  }
+}

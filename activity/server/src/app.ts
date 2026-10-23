@@ -1,0 +1,115 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import type { ServerConfig } from './config';
+import {
+  AdmissionError,
+  INSTANCE_ID_PATTERN,
+  assertInstanceMembership,
+  exchangeCode,
+  fetchDiscordUser,
+  type FetchLike,
+} from './discord';
+import type { Logger } from './logger';
+import { issueTicket } from './ticket';
+
+export interface AppDeps {
+  config: ServerConfig;
+  fetchImpl: FetchLike;
+  now: () => number;
+  logger: Logger;
+}
+
+function asString(value: unknown, maxLength: number): string | null {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLength ? value : null;
+}
+
+export function createApp(deps: AppDeps): express.Express {
+  const { config, fetchImpl, now, logger } = deps;
+  const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  const api = express.Router();
+  api.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  api.use(express.json({ limit: '16kb' }));
+
+  api.get('/config', (_req, res) => {
+    res.json({ clientId: config.discord?.clientId ?? null, dev: config.dev });
+  });
+
+  // Exchange the OAuth code for an access token. Only this server holds the client secret.
+  api.post('/token', async (req: Request, res: Response) => {
+    if (config.discord === null) throw new AdmissionError(503, 'discord_not_configured', 'Discord credentials are not configured');
+    const code = asString((req.body as Record<string, unknown> | undefined)?.code, 512);
+    if (code === null) throw new AdmissionError(400, 'bad_request', 'Missing code');
+    const accessToken = await exchangeCode(fetchImpl, config.discordApiBase, config.discord, code);
+    res.json({ access_token: accessToken });
+  });
+
+  // Verify identity and instance membership, then mint a short-lived single-use WS ticket.
+  api.post('/session', async (req: Request, res: Response) => {
+    if (config.discord === null) throw new AdmissionError(503, 'discord_not_configured', 'Discord credentials are not configured');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const accessToken = asString(body.access_token, 2048);
+    const instanceId = asString(body.instance_id, 128);
+    if (accessToken === null || instanceId === null || !INSTANCE_ID_PATTERN.test(instanceId)) {
+      throw new AdmissionError(400, 'bad_request', 'Missing or malformed access_token / instance_id');
+    }
+    const user = await fetchDiscordUser(fetchImpl, config.discordApiBase, accessToken);
+    await assertInstanceMembership(fetchImpl, config.discordApiBase, config.discord, instanceId, user.id);
+    const { ticket, claims } = issueTicket(
+      config.ticketSecret,
+      { app: config.appId, ins: instanceId, uid: user.id, name: user.name, av: user.avatar },
+      config.ticketTtlMs,
+      now(),
+    );
+    logger.info(`issued session ticket for user ${user.id} in instance ${instanceId}`);
+    res.json({ ticket, expires_at: claims.exp, user: { id: user.id, name: user.name, avatar: user.avatar } });
+  });
+
+  api.use((_req, res) => {
+    res.status(404).json({ error: 'not_found' });
+  });
+  app.use('/api', api);
+
+  app.get('/healthz', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  const staticDir = config.staticDir;
+  if (staticDir !== null && fs.existsSync(path.join(staticDir, 'index.html'))) {
+    app.use(
+      express.static(staticDir, {
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+        },
+      }),
+    );
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AdmissionError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
+    const status = (err as { status?: number } | null)?.status;
+    if (status === 400 || status === 413) {
+      res.status(status).json({ error: 'bad_request', message: 'Malformed request body' });
+      return;
+    }
+    logger.error('unhandled request error', err);
+    res.status(500).json({ error: 'internal_error' });
+  });
+
+  return app;
+}
