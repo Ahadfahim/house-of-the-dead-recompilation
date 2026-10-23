@@ -8,6 +8,8 @@ Use these in a model with access to this repository. For a tool that does not au
 Read tasks.
 ```
 
+If the previous coordinator has already stopped, follow [BACKUP.md](BACKUP.md) for the emergency takeover prompt and local/GitHub recovery steps.
+
 ## Full restore prompt for a fresh tool or chat
 
 ```text

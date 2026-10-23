@@ -13,6 +13,7 @@ That means: restore the context below, check actual repository state, and contin
 | [Task reports](../TASKS/README.md) | Detailed progress, ownership, checks, and recovery notes |
 | [Ready-to-use prompts](PROMPTS.md) | Copyable resume, report, handoff, and status prompts |
 | [Model roster](MODELS.md) | Suggested worker roles, selectors, access checks, and routing rules |
+| [Backup procedure](BACKUP.md) | Exact recovery steps and emergency prompt if the coordinator stops |
 | [Repository rules](../AGENTS.md) | Required reporting, checkpoints, and GitHub synchronization |
 
 ## Reporting to the desk
