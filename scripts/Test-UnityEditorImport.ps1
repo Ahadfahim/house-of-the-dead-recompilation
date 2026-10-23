@@ -48,11 +48,15 @@ $log = if (Test-Path -LiteralPath $editorLog) { Get-Content -LiteralPath $editor
 $record.needsUserActivation = $log -match '(?i)No valid Unity.*licen[cs]e|Failed to activate|license.*not.*active|Entitlement.*not.*active|has not been activated with a valid [Ll]icense'
 $record['licenseClientValidationFailed'] = $log -match '(?i)LicensingClient has failed validation|Error: Code \d+ while verifying Licensing Client signature'
 $compilerErrors = [regex]::Matches($log, 'error CS\d+:').Count
+$shaderErrors = [regex]::Matches($log, 'Shader error in').Count
 $record['compilerErrorLines'] = $compilerErrors
+$record['shaderErrorLines'] = $shaderErrors
+$record['renderTextureFailureLines'] = [regex]::Matches($log, 'Failed to create RenderTexture').Count
+$record['cursorFailureLines'] = [regex]::Matches($log, 'Failed to set the cursor').Count
 $record['finishedUtc'] = [DateTime]::UtcNow.ToString('o')
 $scriptAssemblies = Join-Path $project 'Library\ScriptAssemblies'
 $record['editorCompiledAssembliesPresent'] = (Test-Path -LiteralPath (Join-Path $scriptAssemblies 'Assembly-CSharp.dll')) -and (Test-Path -LiteralPath (Join-Path $scriptAssemblies 'Assembly-CSharp-firstpass.dll'))
-$record.status = if ($record.needsUserActivation) { 'editor rejected licensing; check activation and licensing-client compatibility' } elseif ($process.ExitCode -eq 0 -and $compilerErrors -eq 0 -and $record.editorCompiledAssembliesPresent) { 'batch import exited successfully; inspect log warnings; Play/render/browser not tested' } else { 'failed; inspect editor log' }
+$record.status = if ($record.needsUserActivation) { 'editor rejected licensing; check activation and licensing-client compatibility' } elseif ($process.ExitCode -eq 0 -and $compilerErrors -eq 0 -and $shaderErrors -eq 0 -and $record.editorCompiledAssembliesPresent) { 'batch import exited successfully; inspect log warnings; Play/render/browser not tested' } else { 'failed; inspect editor log' }
 $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding utf8
 Write-Output $record.status
-if ($process.ExitCode -ne 0 -or $compilerErrors -ne 0 -or $record.needsUserActivation -or -not $record.editorCompiledAssembliesPresent) { throw "Unity import not verified. Result: $recordPath" }
+if ($process.ExitCode -ne 0 -or $compilerErrors -ne 0 -or $shaderErrors -ne 0 -or $record.needsUserActivation -or -not $record.editorCompiledAssembliesPresent) { throw "Unity import not verified. Result: $recordPath" }

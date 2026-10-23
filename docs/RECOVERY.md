@@ -91,11 +91,18 @@ Test the patch against a **separate** recovered working copy:
 # Install core editor only for this import diagnostic (no patch WebGL module yet):
 ./scripts/Install-UnityEditor.ps1 -EditorVersion 2020.3.49f1 -EditorOnly
 ./scripts/Prepare-RecoveredProject.ps1 -RecoveryRun '<external-toolkit>/recovered/<validated-run>' -WorkName working-project-2020patch
+python ./scripts/Repair-PlaceholderShaders.py '<external-toolkit>/recovered/<validated-run>/working-project-2020patch'
 & $cli editors add '<external-toolkit>/tools/Unity-2020.3.49f1/Editor/Unity.exe' --format json
 ./scripts/Test-UnityEditorImport.ps1 -RecoveryRun '<external-toolkit>/recovered/<validated-run>' -WorkName working-project-2020patch -EditorVersion 2020.3.49f1 -UseUnityCLI
 ```
 
 The patch route reads manifests/unity-editor-patch-installation.json and the verified CLI installation record. Its manifest must identify the installed editor version and directory. Both setup and import default to the original editor; selecting the patch for import refuses the canonical working-project name. Editor import may update the separate copy's serialized version and assets. Both raw export and canonical original-version working copy remain available. The diagnostic patch installation does not include its WebGL module; omit EditorOnly when that module is needed later.
+
+### Verified editor checkpoint
+
+The separate patch working copy completed full batch import with exit 0 and both editor-generated recovered assemblies present. It reported zero C# compiler errors. The initial import logged five shader parse errors, four RenderTexture format failures under nographics, and 1,767 C# warning lines, mostly fields assigned through serialization or unused members. A successful batch exit alone did not establish clean asset import.
+
+[Repair-PlaceholderShaders.py](../scripts/Repair-PlaceholderShaders.py) expands 16 scientific-notation vector defaults into exact decimal literals in five known dummy shader templates. It requires a prepared working-copy record, preserves raw exports, keeps shader bodies unchanged, and records before/after hashes locally. This fixes exported ShaderLab syntax; it does not recover original shader logic or validate appearance. After repair, another import exited 0 with zero C# and shader-error lines. The import helper now rejects shader-error lines as well as C# errors. An unreadable cursor-texture warning remains for scene validation; headless import does not establish rendering quality, native-plugin compatibility, Play behavior or WebGL readiness.
 
 ## Provenance
 
