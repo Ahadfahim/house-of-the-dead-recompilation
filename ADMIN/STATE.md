@@ -1,12 +1,12 @@
 # Current project state
 
-- Updated (UTC): 2026-10-23T14:46:19Z
+- Updated (UTC): 2026-10-23T15:21:09Z
 - Coordinator: none active; next solo session becomes coordinator
 - Project phase: repository setup and model continuity
 - Current task: none
 - Current task status: idle; all authorized tasks completed
 - Branch: main
-- Last verified checkpoint: 3a9e533 (task registration pushed)
+- Last verified checkpoint: a8379f1 (project desk setup pushed)
 
 ## Current objective and next action
 
@@ -27,6 +27,7 @@ None recorded. Check task records before assuming this is still current. Only th
 - TASKS/ holds durable per-task reports. ADMIN/ is the central desk with a current-task pointer and reusable prompts.
 - Keep reporting per task to avoid conflicting edits; the coordinator maintains this overview.
 - No game implementation has begun. The user has not yet supplied source files, the target game release/platform, or a concrete implementation task.
+- Multi-provider subprocess orchestration was assessed as feasible: Codex, Claude, and Gemini CLIs are installed. Account/model access is unverified; no orchestrator is implemented or activated. The user asked about feasibility, without yet assigning execution.
 
 ## Blockers and user input
 
@@ -35,6 +36,7 @@ None recorded. Check task records before assuming this is still current. Only th
 
 ## Latest completed work
 
+- [Model subprocess orchestration assessment](../TASKS/20261023-subprocess-orchestration-assessment.md): installed tooling and official execution interfaces checked; feasibility and tradeoffs recorded.
 - [Central project desk and one-phrase model handoff](../TASKS/20261023-admin-project-desk.md): master brief, state overview, model reporting rules, and restore/handoff prompts. Completion commit subject: `Add central project desk and one-phrase model restore`.
 - [Shared progress reporting and model handoffs](../TASKS/20261023-model-handoffs.md): required task records, checkpoints, recovery rules, and model entry files; pushed at 743b5b1.
 
