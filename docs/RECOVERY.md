@@ -19,7 +19,7 @@ The code exports are syntactically/type compatible with the supplied player's ma
 
 This does not establish Unity Editor import, scene execution, complete material/shader reconstruction, browser compatibility or multiplayer. AssetRipper's shader export mode is Dummy: shader files are placeholders. Runtime packages are preserved as DLLs by Hybrid script export, so editor/package compatibility still needs testing. StandaloneWindows64 bundles have not become WebGL bundles.
 
-Only the core and selected menu content have been targeted so far. Missing-reference warnings and each run's actual included files must be checked before using an export. Full levels/audio/animations and runtime behavior remain later recovery milestones.
+Validated recovery currently covers the core and selected menu content. Missing-reference warnings and each run's actual included files must be checked before using an export. Complete levels/audio/animations and runtime behavior remain later recovery milestones.
 
 An additional exploratory first-level bundle export produced 13 startup/audio/gameplay/graphics scenes, including Level_1_Gameplay. Its 224 unique missing CAB dependencies map to about 3.50 GB of additional bundles, so this is a partial research export, not a complete playable level. The validated menu working copy remains the editor-import target.
 
@@ -63,6 +63,8 @@ Once installation and account activation are ready, run the editor check against
 ```
 
 It records a timestamped editor-import directory with Unity logs and a result record, checks compiler exit/error lines, and identifies common activation failures. Batch import compiles/imports the project without entering scene Play or building for the browser. It modifies only the prepared working copy and its generated Library/cache data, preserving raw exports. The Unity installer may enable the Windows NetFx3 prerequisite before the separate WebGL installer runs; do not start a second installer over an active setup process.
+
+The current workstation has completed installation of Unity Editor 2020.3.6f1, WebGL support and Hub 3.22.4. `Unity.exe -version` returned 2020.3.6f1 with exit 0. The first batch project import exited 1 at the license gate and reported that Unity was not activated; no editor compilation or scene rendering was verified. Hub was opened for the user's sign-in. After activation, rerun the import helper; its success gate requires the editor-generated firstpass/gameplay DLLs as well as a successful exit and no compiler-error lines. Activation is managed in [Hub Settings > Licenses](https://docs.unity.com/en-us/hub/manage-license).
 
 ## Provenance
 

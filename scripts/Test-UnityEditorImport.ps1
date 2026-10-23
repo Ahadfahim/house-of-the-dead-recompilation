@@ -26,14 +26,19 @@ $record.processId = $process.Id
 $record.status = 'importing'
 $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding utf8
 Write-Output "Unity import check running as PID $($process.Id); log: $editorLog"
-$process.WaitForExit()
+$deadline = [DateTime]::UtcNow.AddMinutes(15)
+while (-not $process.WaitForExit(1000)) {
+    if ([DateTime]::UtcNow -gt $deadline) { Stop-Process -Id $process.Id; $process.WaitForExit(); break }
+}
 $record.exitCode = $process.ExitCode
 $log = if (Test-Path -LiteralPath $editorLog) { Get-Content -LiteralPath $editorLog -Raw } else { '' }
-$record.needsUserActivation = $log -match '(?i)No valid Unity.*licen[cs]e|Failed to activate|license.*not.*active|Entitlement.*not.*active'
+$record.needsUserActivation = $log -match '(?i)No valid Unity.*licen[cs]e|Failed to activate|license.*not.*active|Entitlement.*not.*active|has not been activated with a valid [Ll]icense'
 $compilerErrors = [regex]::Matches($log, 'error CS\d+:').Count
 $record['compilerErrorLines'] = $compilerErrors
 $record['finishedUtc'] = [DateTime]::UtcNow.ToString('o')
-$record.status = if ($record.needsUserActivation) { 'waiting for user license activation' } elseif ($process.ExitCode -eq 0 -and $compilerErrors -eq 0) { 'batch import exited successfully; inspect log warnings; Play/render/browser not tested' } else { 'failed; inspect editor log' }
+$scriptAssemblies = Join-Path $project 'Library\ScriptAssemblies'
+$record['editorCompiledAssembliesPresent'] = (Test-Path -LiteralPath (Join-Path $scriptAssemblies 'Assembly-CSharp.dll')) -and (Test-Path -LiteralPath (Join-Path $scriptAssemblies 'Assembly-CSharp-firstpass.dll'))
+$record.status = if ($record.needsUserActivation) { 'waiting for user license activation' } elseif ($process.ExitCode -eq 0 -and $compilerErrors -eq 0 -and $record.editorCompiledAssembliesPresent) { 'batch import exited successfully; inspect log warnings; Play/render/browser not tested' } else { 'failed; inspect editor log' }
 $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding utf8
 Write-Output $record.status
-if ($process.ExitCode -ne 0 -or $compilerErrors -ne 0) { throw "Unity import not verified. Result: $recordPath" }
+if ($process.ExitCode -ne 0 -or $compilerErrors -ne 0 -or $record.needsUserActivation -or -not $record.editorCompiledAssembliesPresent) { throw "Unity import not verified. Result: $recordPath" }

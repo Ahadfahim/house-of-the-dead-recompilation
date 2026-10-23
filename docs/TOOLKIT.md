@@ -15,6 +15,8 @@ The local toolkit is at `C:/#Generals/game-porting-toolkit`, outside this source
 | Eclipse Temurin JDK | 25.0.4.1+1, Windows x64 | Portable Java 25 required by this Ghidra release |
 | x64dbg / x32dbg | 2026.05.27 snapshot | Native Windows debuggers extracted; executable headers checked; no debugging session started |
 | dnSpyEx | 6.6.0, self-contained Windows x64 | .NET debugger/assembly editor extracted; executable header checked; no debugging session started |
+| Unity Editor + WebGL support | 2020.3.6f1 / 338bb68529b2 | Installed in the external toolkit; editor version command passed; project import awaits user license activation |
+| Unity Hub | 3.22.4 | Installed and opened for user sign-in; verified publisher SHA-512 and signature |
 
 The eight ZIPs are pinned in [analysis-tools.lock.json](../scripts/analysis-tools.lock.json). SHA-256 release-asset digests come from publisher GitHub release metadata; Temurin's digest comes from the Adoptium API, and the .NET SDK uses Microsoft's release-metadata SHA-512. Installation refuses checksum mismatches. Downloads use a partial filename until verification succeeds. No global PATH changes are made. This is an analysis/recovery setup, not a universal executable-to-browser converter.
 
@@ -84,7 +86,7 @@ These are sparse code/documentation checkouts pinned in [reference-sources.lock.
 
 The user's supplied build has now been inspected statically: Unity 2020.3.6f1, Mono, Windows x64, HDRP assemblies and Addressables 1.17.17. See [input inspection](INPUT_INSPECTION.md) for evidence, limits and a repeatable read-only inventory command. This agrees with the earlier mod notes on engine/runtime; exact rendering package revision and game patch number remain unverified.
 
-No exact generic recompilation plugin was found in the searched catalog. [N64Recomp](https://github.com/N64Recomp/N64Recomp) targets N64 binaries; it is not a recompiler for this Unity remake. Ghidra/JDK and complementary debuggers are now installed at the user's request. IL2CPP recovery tools, Unity Editor/Web build support, and Emscripten remain deferred until the actual input and port route require them. Dissonity is downloaded as reference source, not installed in a nonexistent Unity project. No account integrations or paid services were provisioned.
+No exact generic recompilation plugin was found in the searched catalog. [N64Recomp](https://github.com/N64Recomp/N64Recomp) targets N64 binaries; it is not a recompiler for this Unity remake. The matching Unity Editor, WebGL module (including Unity's bundled build tools) and Hub have now been installed during [initial recovery](RECOVERY.md). IL2CPP metadata recovery and a separate standalone Emscripten installation remain deferred. Dissonity is downloaded as reference source and has not been integrated into the recovered project. No account integrations or paid services were provisioned.
 
 Official tool sources: [ILSpy](https://github.com/icsharpcode/ILSpy), [AssetRipper](https://github.com/AssetRipper/AssetRipper), [BepInEx](https://github.com/BepInEx/BepInEx), [Microsoft SDK installation documentation](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-install-script).
 
