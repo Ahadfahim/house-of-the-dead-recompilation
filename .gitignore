@@ -34,3 +34,10 @@ Desktop.ini
 # Personal orchestration lives outside this source repository
 /ADMIN/
 /TASKS/
+
+# Local game inputs and recovery outputs; keep outside source where possible
+/game-input/
+/recovered/
+/toolkit/
+/references/
+/downloads/
