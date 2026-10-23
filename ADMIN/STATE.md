@@ -1,16 +1,16 @@
 # Current project state
 
-- Updated (UTC): 2026-10-23T15:21:09Z
-- Coordinator: none active; next solo session becomes coordinator
+- Updated (UTC): 2026-10-23T15:23:39Z
+- Coordinator: Codex (current chat)
 - Project phase: repository setup and model continuity
-- Current task: none
-- Current task status: idle; all authorized tasks completed
+- Current task: [Expand the model role roster](../TASKS/20261023-model-role-roster.md)
+- Current task status: in_progress
 - Branch: main
-- Last verified checkpoint: a8379f1 (project desk setup pushed)
+- Last verified checkpoint: 63b2493 (subprocess feasibility assessment pushed)
 
 ## Current objective and next action
 
-Project desk and model continuity setup are complete. On "read tasks", load the saved context, verify that no new unfinished tasks exist, then report that the project is ready for the user's next requirement. Do not restart completed setup. The next input needed is the user's first concrete game implementation task and any necessary target/source context.
+Expand the proposed model roster with specialist roles, link it into the desk, review, and push. Consult the current task report for the exact next step. No orchestrator or game implementation is being started.
 
 ## Ready queue, in priority order
 
