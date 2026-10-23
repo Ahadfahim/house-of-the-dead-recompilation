@@ -78,11 +78,11 @@ These are sparse code/documentation checkouts pinned in [reference-sources.lock.
 - SDK and ILSpyCmd version commands passed; AssetRipper headless help/version commands passed.
 - Compiled an independently created tiny test assembly with the local SDK and recovered its AddOne method using ILSpyCmd. Output is under the toolkit's smoke/ folder. This verifies the tool path, not compatibility with the user's game.
 - Verified Java 25, Ghidra application version and x64dbg/x32dbg/dnSpyEx executable headers. The optional Ghidra smoke imports the portable JDK's native java.exe, analyzes it, and requires successful function decompilation through [ToolkitSmoke.java](../scripts/ghidra/ToolkitSmoke.java). This checks Ghidra's actual native decompiler path without processing a game.
-- No game process was started, patched, or decompiled; BepInEx remains staged until the actual runtime, architecture, and game path are verified.
+- Initial tool installation did not process a game. Subsequent static input inspection listed gameplay types and decompiled one small class locally; see INPUT_INSPECTION.md. No game process has been started or patched; BepInEx remains staged.
 
 ## Next steps and deferred components
 
-The user is providing game files. Inspect that local build first to verify the engine version, Mono versus IL2CPP, architecture, and dependency inventory. Public mod notes describe one Unity 2020.3.6f1 Mono/HDRP build; that is a lead rather than verification of the user's files.
+The user's supplied build has now been inspected statically: Unity 2020.3.6f1, Mono, Windows x64, HDRP assemblies and Addressables 1.17.17. See [input inspection](INPUT_INSPECTION.md) for evidence, limits and a repeatable read-only inventory command. This agrees with the earlier mod notes on engine/runtime; exact rendering package revision and game patch number remain unverified.
 
 No exact generic recompilation plugin was found in the searched catalog. [N64Recomp](https://github.com/N64Recomp/N64Recomp) targets N64 binaries; it is not a recompiler for this Unity remake. Ghidra/JDK and complementary debuggers are now installed at the user's request. IL2CPP recovery tools, Unity Editor/Web build support, and Emscripten remain deferred until the actual input and port route require them. Dissonity is downloaded as reference source, not installed in a nonexistent Unity project. No account integrations or paid services were provisioned.
 

@@ -4,9 +4,9 @@ Workspace for the House of the Dead recompilation project.
 
 ## Project status
 
-Initial repository setup. Source code, build instructions, and project documentation will be added as development progresses.
+Initial tooling and input inspection are complete. The supplied game is a Unity 2020.3.6f1 Windows x64 Mono build with managed assemblies and Addressables content. See [verified input findings and porting constraints](docs/INPUT_INSPECTION.md). Original project recovery and a browser build have not been demonstrated.
 
-Public reference sources and portable analysis tools have been prepared outside this repository. See [toolkit setup and verification](docs/TOOLKIT.md). No game/browser port has been built yet; the user is handling the game inputs.
+Public reference sources, game inputs and portable analysis tools are stored outside this repository. See [toolkit setup and verification](docs/TOOLKIT.md). Game binaries/assets, raw inventories and recovered code are not uploaded to this repository.
 
 The toolkit includes ILSpy, AssetRipper, Ghidra with Java 25, x64dbg and dnSpyEx, plus a staged BepInEx package. Pinned setup scripts keep third-party binaries outside this repository.
 
