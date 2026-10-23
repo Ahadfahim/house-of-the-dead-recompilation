@@ -1,12 +1,12 @@
 # Current project state
 
-- Updated (UTC): 2026-10-23T15:25:32Z
+- Updated (UTC): 2026-10-23T15:27:27Z
 - Coordinator: none active; next solo session becomes coordinator
 - Project phase: repository setup and model continuity
 - Current task: none
 - Current task status: idle; all authorized tasks completed
 - Branch: main
-- Last verified checkpoint: 2235337 (model roster task registration pushed)
+- Last verified checkpoint: 0cc512f (specialist model roster pushed)
 
 ## Current objective and next action
 
@@ -37,6 +37,7 @@ None recorded. Check task records before assuming this is still current. Only th
 
 ## Latest completed work
 
+- [Claude subprocess usage](../TASKS/20261023-claude-subprocess-usage.md): plan-authenticated subprocesses share the plan limits; API-key billing is separate; exact consumption parity is not guaranteed.
 - [Expand the model role roster](../TASKS/20261023-model-role-roster.md): eight proposed model roles, access distinctions, routing/reporting rules, and official references in ADMIN/MODELS.md.
 - [Model subprocess orchestration assessment](../TASKS/20261023-subprocess-orchestration-assessment.md): installed tooling and official execution interfaces checked; feasibility and tradeoffs recorded.
 - [Central project desk and one-phrase model handoff](../TASKS/20261023-admin-project-desk.md): master brief, state overview, model reporting rules, and restore/handoff prompts. Completion commit subject: `Add central project desk and one-phrase model restore`.
