@@ -64,7 +64,24 @@ Once installation and account activation are ready, run the editor check against
 
 It records a timestamped editor-import directory with Unity logs and a result record, checks compiler exit/error lines, and identifies common activation failures. Batch import compiles/imports the project without entering scene Play or building for the browser. It modifies only the prepared working copy and its generated Library/cache data, preserving raw exports. The Unity installer may enable the Windows NetFx3 prerequisite before the separate WebGL installer runs; do not start a second installer over an active setup process.
 
-The current workstation has completed installation of Unity Editor 2020.3.6f1, WebGL support and Hub 3.22.4. `Unity.exe -version` returned 2020.3.6f1 with exit 0. The first batch project import exited 1 at the license gate and reported that Unity was not activated; no editor compilation or scene rendering was verified. Hub was opened for the user's sign-in. After activation, rerun the import helper; its success gate requires the editor-generated firstpass/gameplay DLLs as well as a successful exit and no compiler-error lines. Activation is managed in [Hub Settings > Licenses](https://docs.unity.com/en-us/hub/manage-license).
+The current workstation has completed installation of Unity Editor 2020.3.6f1, WebGL support and Hub 3.22.4. `Unity.exe -version` returned 2020.3.6f1 with exit 0. The first batch project import exited 1 at the license gate. After the user's sign-in, Unity CLI confirmed an active Assigned Unity Personal license, but direct and CLI-launched imports with 2020.3.6f1 still exited 1 before compilation. The old editor rejects the Hub licensing client's signature, successfully connects to its own bundled client, then rejects activation. This evidence does not establish the underlying cause. No editor compilation or scene rendering was verified.
+
+The import record's historical `needsUserActivation` field means the editor log rejected licensing; it does not prove that the machine lacks an active license. `licenseClientValidationFailed` records the separate signature/validation diagnostic. Check both licensing state and editor/client compatibility before asking for repeated activation. The success gate requires editor-generated firstpass/gameplay DLLs, a successful exit and no compiler-error lines. Activation is managed in [Hub Settings > Licenses](https://docs.unity.com/en-us/hub/manage-license).
+
+### Isolated CLI diagnostics
+
+[Install-UnityCLI.ps1](../scripts/Install-UnityCLI.ps1) installs pinned Unity CLI 1.0.0-beta.14 outside the repository, validates its publisher SHA-256 and Unity Authenticode signature, and records provenance. It leaves Hub binaries and PATH unchanged. The bundled Hub CLI is a separate version; this installation does not replace it.
+
+```powershell
+./scripts/Install-UnityCLI.ps1
+$cli = '<external-toolkit>/tools/UnityCLI-1.0.0-beta.14/unity.exe'
+& $cli license status --format json --non-interactive
+# Windows registration takes the actual executable:
+& $cli editors add '<external-toolkit>/tools/Unity-2020.3.6f1/Editor/Unity.exe' --format json
+& $cli run '<external-toolkit>/recovered/<validated-run>/working-project' --editor-version 2020.3.6f1 --timeout 180 --log-file '<external-log-path>' --no-tail --format json -- -nographics
+```
+
+Keep license output local because it can contain organization and machine identifiers. Do not change signature-verification settings, edit license files, or upgrade the canonical recovered project merely to test activation. An isolated empty project and a separate 2020.3 patch installation can distinguish editor compatibility from recovered-game failures. Preserve any unrelated open Unity projects.
 
 ## Provenance
 
