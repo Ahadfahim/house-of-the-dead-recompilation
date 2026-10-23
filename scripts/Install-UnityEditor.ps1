@@ -1,6 +1,12 @@
-param([string]$ToolkitRoot = 'C:\#Generals\game-porting-toolkit', [switch]$DownloadOnly)
+param(
+    [string]$ToolkitRoot = 'C:\#Generals\game-porting-toolkit',
+    [switch]$DownloadOnly,
+    [ValidateSet('2020.3.6f1','2020.3.49f1')][string]$EditorVersion = '2020.3.6f1',
+    [switch]$EditorOnly
+)
 $ErrorActionPreference = 'Stop'
-$version = '2020.3.6f1'
+$version = $EditorVersion
+$revision = @{ '2020.3.6f1'='338bb68529b2'; '2020.3.49f1'='18249dd5551b' }[$version]
 $root = [IO.Path]::GetFullPath($ToolkitRoot)
 $editorRoot = Join-Path $root ('tools\Unity-' + $version)
 $downloads = Join-Path $root 'downloads'
@@ -10,11 +16,12 @@ $release = Invoke-RestMethod -Uri ('https://services.api.unity.com/unity/editor/
 $release | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath (Join-Path $manifests ('unity-editor-release-'+$version+'.json')) -Encoding utf8
 $download = @($release.results | Where-Object version -eq $version)[0].downloads | Where-Object { $_.platform -eq 'WINDOWS' -and $_.architecture -eq 'X86_64' } | Select-Object -First 1
 if ($null -eq $download) { throw 'No exact matching Windows editor release in official metadata.' }
-$packages = @($download) + @($download.modules | Where-Object id -eq 'webgl')
-if ($packages.Count -ne 2) { throw 'Expected editor and WebGL module metadata.' }
+$packages = @($download)
+if (-not $EditorOnly) { $packages += @($download.modules | Where-Object id -eq 'webgl') }
+if ($packages.Count -ne $(if ($EditorOnly) { 1 } else { 2 })) { throw 'Expected requested editor/module metadata.' }
 $records = @()
 foreach ($package in $packages) {
-    if ($package.url -notlike 'https://download.unity3d.com/download_unity/338bb68529b2/*') { throw 'Unexpected publisher/revision in editor package URL.' }
+    if ($package.url -notlike ('https://download.unity3d.com/download_unity/'+$revision+'/*')) { throw 'Unexpected publisher/revision in editor package URL.' }
     $archive = Join-Path $downloads ([IO.Path]::GetFileName(([Uri]$package.url).AbsolutePath))
     if (-not (Test-Path -LiteralPath $archive)) {
         Write-Output ('Downloading Unity component: ' + [IO.Path]::GetFileName($archive))
@@ -29,7 +36,8 @@ foreach ($package in $packages) {
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Unity Technologies') { throw "Unity installer signature not trusted: $($signature.Status)" }
     $records += [pscustomobject]@{file=$archive;source=$package.url;publisherMd5=$expectedMd5;sha256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash;signature=$signature.Status.ToString();signer=$signature.SignerCertificate.Subject}
 }
-[pscustomobject]@{version=$version;revision='338bb68529b2';editorDirectory=$editorRoot;packages=$records;installed=$false} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $manifests 'unity-editor-installation.json') -Encoding utf8
+$installationFile = if ($version -eq '2020.3.6f1') { 'unity-editor-installation.json' } else { 'unity-editor-patch-installation.json' }
+[pscustomobject]@{version=$version;revision=$revision;editorDirectory=$editorRoot;packages=$records;installed=$false;webglRequested=(-not $EditorOnly)} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $manifests $installationFile) -Encoding utf8
 if ($DownloadOnly) { Write-Output 'Verified Unity installers staged; installation not requested.'; return }
 for ($index=0; $index -lt $records.Count; $index++) {
     $expectedEntry = if ($index -eq 0) { Join-Path $editorRoot 'Editor\Unity.exe' } else { Join-Path $editorRoot 'Editor\Data\PlaybackEngines\WebGLSupport\UnityEditor.WebGL.Extensions.dll' }
@@ -41,5 +49,6 @@ for ($index=0; $index -lt $records.Count; $index++) {
     }
     if (-not (Test-Path -LiteralPath $expectedEntry)) { throw "Unity component entry missing after installation: $expectedEntry" }
 }
-[pscustomobject]@{version=$version;revision='338bb68529b2';editorDirectory=$editorRoot;packages=$records;installed=$true;licenseActivation='user handles account/license; not performed by script'} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $manifests 'unity-editor-installation.json') -Encoding utf8
-Write-Output "Installed Unity $version and WebGL support at $editorRoot. Account/license activation remains separate."
+[pscustomobject]@{version=$version;revision=$revision;editorDirectory=$editorRoot;packages=$records;installed=$true;webglRequested=(-not $EditorOnly);licenseActivation='user handles account/license; not performed by script'} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $manifests $installationFile) -Encoding utf8
+$components = if ($EditorOnly) { 'Editor' } else { 'Editor and WebGL support' }
+Write-Output "Installed Unity $version $components at $editorRoot. Account/license activation remains separate."

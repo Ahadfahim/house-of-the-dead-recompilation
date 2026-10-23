@@ -81,7 +81,21 @@ $cli = '<external-toolkit>/tools/UnityCLI-1.0.0-beta.14/unity.exe'
 & $cli run '<external-toolkit>/recovered/<validated-run>/working-project' --editor-version 2020.3.6f1 --timeout 180 --log-file '<external-log-path>' --no-tail --format json -- -nographics
 ```
 
-Keep license output local because it can contain organization and machine identifiers. Do not change signature-verification settings, edit license files, or upgrade the canonical recovered project merely to test activation. An isolated empty project and a separate 2020.3 patch installation can distinguish editor compatibility from recovered-game failures. Preserve any unrelated open Unity projects.
+Keep license output and raw Editor logs local: logs can include access tokens as well as organization and machine identifiers. Filter diagnostics before displaying them. Do not change signature-verification settings or edit license files. Preserve any unrelated open Unity projects.
+
+The isolated 2020.3.49f1 editor installation passed an empty-project batch import with exit 0 using the existing active license. It required no new activation or verification override. The original 2020.3.6f1 editor still failed. A signature-validation warning also appears in the successful patch log, so that warning alone does not prove import failure. This establishes a working license route for the patch, not game compatibility. The patch installer was checked against official release MD5 metadata and a valid Unity Authenticode signature; local SHA-256 and installation evidence are recorded outside the repository. The CLI installer launcher failed with Windows error 123, and direct execution from its redirected AppData download cache exited 2. Copying the verified installer into the external toolkit's downloads directory and invoking it there completed with exit 0.
+
+Test the patch against a **separate** recovered working copy:
+
+```powershell
+# Install core editor only for this import diagnostic (no patch WebGL module yet):
+./scripts/Install-UnityEditor.ps1 -EditorVersion 2020.3.49f1 -EditorOnly
+./scripts/Prepare-RecoveredProject.ps1 -RecoveryRun '<external-toolkit>/recovered/<validated-run>' -WorkName working-project-2020patch
+& $cli editors add '<external-toolkit>/tools/Unity-2020.3.49f1/Editor/Unity.exe' --format json
+./scripts/Test-UnityEditorImport.ps1 -RecoveryRun '<external-toolkit>/recovered/<validated-run>' -WorkName working-project-2020patch -EditorVersion 2020.3.49f1 -UseUnityCLI
+```
+
+The patch route reads manifests/unity-editor-patch-installation.json and the verified CLI installation record. Its manifest must identify the installed editor version and directory. Both setup and import default to the original editor; selecting the patch for import refuses the canonical working-project name. Editor import may update the separate copy's serialized version and assets. Both raw export and canonical original-version working copy remain available. The diagnostic patch installation does not include its WebGL module; omit EditorOnly when that module is needed later.
 
 ## Provenance
 

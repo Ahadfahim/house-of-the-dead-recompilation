@@ -1,7 +1,9 @@
 param(
     [Parameter(Mandatory)][string]$RecoveryRun,
     [string]$ToolkitRoot = 'C:\#Generals\game-porting-toolkit',
-    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$WorkName = 'working-project'
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$WorkName = 'working-project',
+    [ValidateSet('2020.3.6f1','2020.3.49f1')][string]$EditorVersion = '2020.3.6f1',
+    [switch]$UseUnityCLI
 )
 $ErrorActionPreference = 'Stop'
 $runRoot = (Resolve-Path -LiteralPath $RecoveryRun).Path.TrimEnd('\')
@@ -10,9 +12,11 @@ $project = (Resolve-Path -LiteralPath $compileRecord.workingProject).Path.TrimEn
 if ($project -ne (Join-Path $runRoot $WorkName)) { throw 'Import only the prepared working copy, never raw exports or input.' }
 if ($compileRecord.firstpassCompilerExit -ne 0 -or $compileRecord.compilerExit -ne 0) { throw 'Prepare and compile the recovered source first.' }
 $version = Get-Content -LiteralPath (Join-Path $project 'ProjectSettings\ProjectVersion.txt') -Raw
-if ($version -notmatch 'm_EditorVersion: 2020\.3\.6f1\s') { throw 'Project version differs from the pinned editor.' }
-$installation = Get-Content -LiteralPath (Join-Path $ToolkitRoot 'manifests\unity-editor-installation.json') -Raw | ConvertFrom-Json
-if (-not $installation.installed) { throw 'Finish the editor/WebGL installation before importing.' }
+if ($version -notmatch 'm_EditorVersion: 2020\.3\.6f1\s' -and $version -notmatch ('m_EditorVersion: '+[regex]::Escape($EditorVersion)+'\s')) { throw 'Project version differs from the pinned editor or original recovery version.' }
+if ($EditorVersion -ne '2020.3.6f1' -and $WorkName -eq 'working-project') { throw 'Use a separately prepared WorkName for a patch upgrade; preserve the canonical copy.' }
+$installationFile = if ($EditorVersion -eq '2020.3.6f1') { 'unity-editor-installation.json' } else { 'unity-editor-patch-installation.json' }
+$installation = Get-Content -LiteralPath (Join-Path $ToolkitRoot ('manifests\'+$installationFile)) -Raw | ConvertFrom-Json
+if (-not $installation.installed -or $installation.version -ne $EditorVersion) { throw 'Finish the selected editor installation before importing.' }
 $editor = Join-Path $installation.editorDirectory 'Editor\Unity.exe'
 $checkRoot = Join-Path $runRoot ('editor-import-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ'))
 New-Item -ItemType Directory -Path $checkRoot | Out-Null
@@ -21,12 +25,21 @@ $recordPath = Join-Path $checkRoot 'result.json'
 $record = [ordered]@{startedUtc=[DateTime]::UtcNow.ToString('o');workingProject=$project;method='Unity batch import/compilation; no scene Play or browser build';status='starting';editorLog=$editorLog;processId=$null;exitCode=$null;needsUserActivation=$false}
 $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding utf8
 $arguments = @('-batchmode','-nographics','-quit','-projectPath',('"'+$project+'"'),'-logFile',('"'+$editorLog+'"'))
-$process = Start-Process -FilePath $editor -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput (Join-Path $checkRoot 'stdout.log') -RedirectStandardError (Join-Path $checkRoot 'stderr.log') -PassThru
+$executable = $editor
+if ($UseUnityCLI) {
+    $cliInstallation = Get-Content -LiteralPath (Join-Path $ToolkitRoot 'manifests\unity-cli-installation.json') -Raw | ConvertFrom-Json
+    $executable = $cliInstallation.executable
+    if (-not (Test-Path -LiteralPath $executable) -or (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $cliInstallation.sha256) { throw 'Install and verify the pinned Unity CLI first.' }
+    $arguments = @('run',('"'+$project+'"'),'--editor-version',$EditorVersion,'--timeout','900','--log-file',('"'+$editorLog+'"'),'--no-tail','--format','json','--non-interactive','--','-nographics')
+}
+$record['editorVersion'] = $EditorVersion
+$record['launcher'] = if ($UseUnityCLI) { 'Unity CLI; bounded batch run' } else { 'direct editor' }
+$process = Start-Process -FilePath $executable -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput (Join-Path $checkRoot 'stdout.log') -RedirectStandardError (Join-Path $checkRoot 'stderr.log') -PassThru
 $record.processId = $process.Id
 $record.status = 'importing'
 $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding utf8
 Write-Output "Unity import check running as PID $($process.Id); log: $editorLog"
-$deadline = [DateTime]::UtcNow.AddMinutes(15)
+$deadline = [DateTime]::UtcNow.AddSeconds($(if ($UseUnityCLI) { 930 } else { 900 }))
 while (-not $process.WaitForExit(1000)) {
     if ([DateTime]::UtcNow -gt $deadline) { Stop-Process -Id $process.Id; $process.WaitForExit(); break }
 }
