@@ -181,7 +181,135 @@ try {
       fs.writeFileSync(path.join(out, `frame-${String(s).padStart(3, '0')}s.png`), Buffer.from(png.split(',')[1], 'base64'));
     }
     console.log(`smoke[${label}] ${s}s nonBlack=${sample.nonBlack} pal=${sample.palette}:${sample.paletteCoverage} guestFps=${sample.guestFps} mirror=${sample.mirrorFps}`);
+    if (titleAt !== null && s >= titleAt + 2) break;
   }
+
+  // ---- Navigate Title -> Main Menu -> Arcade and join P2 via runtime.setInput() ----
+  const gameplay = await page.evaluate(async () => {
+    const rt = window.hod1Demo.runtime;
+    const win = document.querySelector('iframe')?.contentWindow;
+    const AIM_MAX = 0xffff;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const toAim = (v) => Math.round(Math.max(0, Math.min(1, v)) * AIM_MAX);
+
+    const moveP1 = async (x0, y0, x1, y1, steps = 20, stepMs = 15) => {
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        rt.setInput(1, {
+          aimX: toAim(x0 + (x1 - x0) * t),
+          aimY: toAim(y0 + (y1 - y0) * t),
+          trigger: false,
+          reload: false,
+          start: false,
+        });
+        await sleep(stepMs);
+      }
+    };
+
+    const clickP1 = async (x, y) => {
+      const aimX = toAim(x), aimY = toAim(y);
+      rt.setInput(1, { aimX, aimY, trigger: false, reload: false, start: false });
+      await sleep(80);
+      rt.setInput(1, { aimX, aimY, trigger: true, reload: false, start: false });
+      await sleep(150);
+      rt.setInput(1, { aimX, aimY, trigger: false, reload: false, start: false });
+    };
+
+    const pulseGun = async (slot, x, y, opts = {}) => {
+      const aimX = toAim(x), aimY = toAim(y);
+      rt.setInput(slot, {
+        aimX,
+        aimY,
+        trigger: Boolean(opts.trigger),
+        reload: Boolean(opts.reload),
+        start: Boolean(opts.start),
+      });
+      await sleep(80);
+      rt.setInput(slot, { aimX, aimY, trigger: false, reload: false, start: false });
+    };
+
+    const readGuestState = () => {
+      const app = (win?.wineShell?.runningApps || [])[0];
+      const wine = app?.wine;
+      if (!wine?.memory || !win?.RegionMap) return null;
+      const dv = new DataView(wine.memory.buffer);
+      const wa = (va) => win.RegionMap.GUEST_BASE + va - 0x400000;
+      const i32 = (va) => dv.getInt32(wa(va), true);
+      const u8 = (va) => dv.getUint8(wa(va));
+      const i16 = (va) => dv.getInt16(wa(va), true);
+      const vfs = wine._helpCtx?.vfs;
+      const disc = vfs?.cdAudioDrives?.get('d');
+      return {
+        cdAudio: disc ? {
+          drive: disc.drive,
+          audioTracks: disc.audioTracks?.length ?? 0,
+          missingTracks: disc.missingTracks ?? [],
+        } : null,
+        audioOutput: {
+          hasAudioNode: rt.getAudioNode() !== null,
+          hasMediaStream: Boolean(win.WineAudioOutput?.getMediaStream?.()),
+        },
+        gamebios: {
+          gunPresent: i32(0x5cd354),
+          devices: [i32(0xd5b200), i32(0xd5b204)],
+          freePlayCfg: i32(0xd5b35c),
+          paused: i32(0x5cd358),
+          players: [0, 1].map((p) => ({
+            state: i32(0xd9f05c + p * 0xcc),
+            life: i32(0xd9f068 + p * 0xcc),
+            maxLife: i32(0xd9f06c + p * 0xcc),
+            bullets: u8(0xd9f099 + p * 0xcc),
+            aim: [i16(0xd9f5e0 + p * 0x1c), i16(0xd9f5e2 + p * 0x1c)],
+            shotAt: [i16(0xd9f5e4 + p * 0x1c), i16(0xd9f5e6 + p * 0x1c)],
+          })),
+          deviceStats: win.Hod1Gamebios?.lastDevice?.stats?.() ?? null,
+        },
+      };
+    };
+
+    // Click Title -> Main Menu -> Arcade using outer runtime.setInput(1, ...)
+    await clickP1(0.5, 0.5);
+    await sleep(2200);
+    await moveP1(0.5, 0.5, 0.0, 0.0, 20, 15);
+    await sleep(400);
+    await moveP1(0.0, 0.0, 0.5, 0.46, 30, 15);
+    await sleep(600);
+    await clickP1(0.5, 0.46);
+
+    // Wait up to 20s for P1 to enter active gameplay (state === 5, life > 0)
+    let state = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(500);
+      state = readGuestState();
+      if (state?.gamebios?.players?.[0]?.state === 5 && state.gamebios.players[0].life > 0) {
+        break;
+      }
+    }
+
+    // Join P2 with a trigger edge via runtime.setInput(2, ...), then fire P1 and P2 shots
+    if (state?.gamebios?.players?.[0]?.state === 5) {
+      await pulseGun(2, 0.7, 0.5, { trigger: true });
+      await sleep(350);
+      await pulseGun(1, 0.3, 0.6, { trigger: true });
+      await sleep(350);
+      await pulseGun(2, 0.75, 0.45, { trigger: true });
+      await sleep(350);
+      state = readGuestState();
+    }
+    return state;
+  });
+  result.gameplay = gameplay;
+  result.checks.cdAudioMounted = gameplay?.cdAudio?.audioTracks === 11;
+  result.checks.audioStreamReady = Boolean(gameplay?.audioOutput?.hasAudioNode && gameplay?.audioOutput?.hasMediaStream);
+  result.checks.arcadeTwoPlayerReady = Boolean(
+    gameplay?.gamebios?.gunPresent === 1 &&
+    gameplay?.gamebios?.devices?.[0] === 5 &&
+    gameplay?.gamebios?.devices?.[1] === 6 &&
+    gameplay?.gamebios?.players?.[0]?.state === 5 &&
+    gameplay?.gamebios?.players?.[0]?.life > 0 &&
+    gameplay?.gamebios?.players?.[1]?.state === 5 &&
+    gameplay?.gamebios?.players?.[1]?.life > 0
+  );
   await page.screenshot({ path: path.join(out, 'page.png') });
   // The invisible runtime iframe must never keep keyboard focus from the host page.
   result.focusSamples = [...new Set(focusSamples)];
@@ -209,7 +337,10 @@ try {
   await browser.close();
   server.kill();
 }
-console.log(`smoke[${label}] ${result.pass ? 'PASS' : 'FAIL'} crossOriginIsolated=${result.crossOriginIsolated} title@${result.titleAtSeconds}s ` +
-  `guestFps=${JSON.stringify(result.guestFps)} -> ${out}`);
+console.log(
+  `smoke[${label}] ${result.pass ? 'PASS' : 'FAIL'} crossOriginIsolated=${result.crossOriginIsolated} ` +
+  `title@${result.titleAtSeconds}s cdAudio=${result.checks.cdAudioMounted} audioStream=${result.checks.audioStreamReady} ` +
+  `arcade2P=${result.checks.arcadeTwoPlayerReady} guestFps=${JSON.stringify(result.guestFps)} -> ${out}`
+);
 if (result.error) console.error(result.error);
 process.exit(result.pass ? 0 : 1);

@@ -96,6 +96,10 @@ export class Hod1Runtime implements RuntimeAdapter {
   private mirrorFrames = 0;
   private mirrorSince = 0;
   private mirrorFps = 0;
+  private lastP1MouseX = -1;
+  private lastP1MouseY = -1;
+  private lastP1MouseDown = false;
+  private cancelWait: ((reason: Error) => void) | null = null;
   private disposed = false;
   private _info: RuntimeInfo = {
     id: 'original',
@@ -139,24 +143,59 @@ export class Hod1Runtime implements RuntimeAdapter {
     // berrry names files by their URL's last path segment (app-local DLL lookup, launch
     // progress), so each blob: URL carries its game path in the fragment. fetch() drops
     // the fragment; `url.split('/').pop()` sees GAMEBIOS.DLL instead of a UUID.
-    const url = (f: GameFile): string => {
+    const byLowerPath = new Map<string, { file: GameFile; blobUrl: string }>();
+    for (const f of files) {
       const u = URL.createObjectURL(f.file);
       this.urls.push(u);
-      return `${u}#/${f.path.split('/').map(encodeURIComponent).join('/')}`;
-    };
+      const blobUrl = `${u}#/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+      byLowerPath.set(f.path.toLowerCase(), { file: f, blobUrl });
+    }
+    const exeEntry = byLowerPath.get(MAIN_EXE.toLowerCase());
+    if (!exeEntry) throw new Hod1LoadError('missing-file', `${MAIN_EXE} is missing.`, [MAIN_EXE]);
+
+    const trackMap: Record<number, string> = {};
+    for (let trackNo = 2; trackNo <= 12; trackNo++) {
+      const key = `music/track${String(trackNo).padStart(2, '0')}.ogg`;
+      const trackEntry = byLowerPath.get(key);
+      if (trackEntry) {
+        trackMap[trackNo] = trackEntry.blobUrl;
+      }
+    }
+
     // The game opens its data relative to the working directory, so the tree mounts at C:\.
-    // Sizes let berrry's file policy stream large data on first read (lib/app-files.js).
+    // Sizes let berrry's file policy stream large data on first read (lib/app-files.js);
+    // .cfg/.dll/.ini/.pal/.tbl are marked eager so THOTD.CFG and DLLs are resident before
+    // Hod1Gamebios.applyConfigOverlay() runs.
     const data = files
       .filter((f) => f !== exe)
-      .map((f) => ({ url: url(f), vfsPath: 'c:\\' + f.path.replace(/\//g, '\\'), size: f.file.size }));
+      .map((f) => {
+        const item = byLowerPath.get(f.path.toLowerCase())!;
+        const eager = /\.(?:cfg|dll|ini|pal|tbl)$/i.test(f.path);
+        return {
+          url: item.blobUrl,
+          vfsPath: 'c:\\' + f.path.replace(/\//g, '\\'),
+          size: f.file.size,
+          ...(eager ? { eager: true } : {}),
+        };
+      });
     this.entry = {
       // The guest-visible name. Its bytes come from exeUrl (patch 0003), so host.js keeps
       // no URL directory for the EXE and never resolves a sibling DLL through it.
       exe: MAIN_EXE,
-      exeUrl: url(exe),
+      exeUrl: exeEntry.blobUrl,
       label: 'The House of the Dead',
       files: data,
       requiredFiles: true,
+      relativeMouse: false,
+      hod1Gamebios: { p1: 5, p2: 6, freePlay: true },
+      cdAudio: Object.keys(trackMap).length > 0 ? {
+        trackFiles: trackMap,
+        firstTrack: 1,
+        lastTrack: 12,
+        dataTracks: [1],
+        drive: 'D',
+        volumeLabel: 'HOTD',
+      } : undefined,
     };
     return this._info;
   }
@@ -242,22 +281,79 @@ export class Hod1Runtime implements RuntimeAdapter {
   }
 
   setInput(slot: 1 | 2, input: PlayerInput): void {
+    const clampedX = Math.min(AIM_MAX, Math.max(0, Number.isFinite(input.aimX) ? input.aimX : AIM_MAX / 2)) / AIM_MAX;
+    const clampedY = Math.min(AIM_MAX, Math.max(0, Number.isFinite(input.aimY) ? input.aimY : AIM_MAX / 2)) / AIM_MAX;
     const api = this.win()?.hod1Input;
     if (!api) {
       if (!this.inputWarned) {
         this.inputWarned = true;
         console.warn('[hod1] setInput ignored: this runtime build has no light-gun input (hod1Input arrives with the hod1-2p patch).');
       }
-      return;
+    } else {
+      // HOD1 reloads by firing off-screen; the Activity's reload button maps to that.
+      api.set(slot, {
+        x: clampedX,
+        y: clampedY,
+        trigger: input.trigger || input.reload,
+        start: input.start,
+        offscreen: input.reload,
+      });
     }
-    // HOD1 reloads by firing off-screen; the Activity's reload button maps to that.
-    api.set(slot, {
-      x: Math.min(AIM_MAX, Math.max(0, input.aimX)) / AIM_MAX,
-      y: Math.min(AIM_MAX, Math.max(0, input.aimY)) / AIM_MAX,
-      trigger: input.trigger || input.reload,
-      start: input.start,
-      offscreen: input.reload,
-    });
+
+    // Forward P1 pointer movement and primary clicks (trigger && !reload) as DOM MouseEvents
+    // to the iframe's #screen canvas so the outer Activity/demo UI can navigate Title ->
+    // Main Menu -> Arcade without raw iframe interaction.
+    if (slot === 1) {
+      const win = this.win() as (BerrryWindow & typeof globalThis) | null;
+      const canvas = win?.document?.getElementById('screen') as HTMLCanvasElement | null | undefined;
+      if (win && canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const width = rect.width > 0 ? rect.width : (canvas.width || WIDTH);
+        const height = rect.height > 0 ? rect.height : (canvas.height || HEIGHT);
+        const clientX = rect.left + clampedX * width;
+        const clientY = rect.top + clampedY * height;
+        const primaryDown = Boolean(input.trigger && !input.reload);
+        const MouseEventCtor = win.MouseEvent || MouseEvent;
+        if (
+          clampedX !== this.lastP1MouseX ||
+          clampedY !== this.lastP1MouseY ||
+          primaryDown !== this.lastP1MouseDown
+        ) {
+          canvas.dispatchEvent(new MouseEventCtor('mousemove', {
+            bubbles: true,
+            cancelable: true,
+            clientX,
+            clientY,
+            button: 0,
+            buttons: primaryDown ? 1 : 0,
+          }));
+        }
+        if (primaryDown && !this.lastP1MouseDown) {
+          canvas.dispatchEvent(new MouseEventCtor('mousedown', {
+            bubbles: true,
+            cancelable: true,
+            clientX,
+            clientY,
+            button: 0,
+            buttons: 1,
+          }));
+        } else if (!primaryDown && this.lastP1MouseDown) {
+          const upInit: MouseEventInit = {
+            bubbles: true,
+            cancelable: true,
+            clientX,
+            clientY,
+            button: 0,
+            buttons: 0,
+          };
+          canvas.dispatchEvent(new MouseEventCtor('mouseup', upInit));
+          win.dispatchEvent(new MouseEventCtor('mouseup', upInit));
+        }
+        this.lastP1MouseX = clampedX;
+        this.lastP1MouseY = clampedY;
+        this.lastP1MouseDown = primaryDown;
+      }
+    }
   }
 
   setOverlay(painter: OverlayPainter | null): void {
@@ -300,12 +396,17 @@ export class Hod1Runtime implements RuntimeAdapter {
     return new Promise((resolve, reject) => {
       const startedAt = performance.now();
       let lastStatus = '';
+      let settled = false;
       const done = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        this.cancelWait = null;
         if (this.statusTimer !== null) clearInterval(this.statusTimer);
         this.statusTimer = null;
         if (error) reject(error);
         else resolve();
       };
+      this.cancelWait = (reason: Error) => done(reason);
       this.statusTimer = setInterval(() => {
         if (this.frame !== frame) return done(new Error('Hod1Runtime: stopped during start()'));
         const win = this.win();
@@ -381,32 +482,71 @@ export class Hod1Runtime implements RuntimeAdapter {
    */
   private guardFocus(frame: HTMLIFrameElement): void {
     let hostFocus: Element | null = document.activeElement;
+    const reclaim = (): void => {
+      if (this.frame !== frame || document.activeElement !== frame) return;
+      try {
+        const innerActive = frame.contentDocument?.activeElement as HTMLElement | null | undefined;
+        innerActive?.blur?.();
+      } catch {
+        // ignore
+      }
+      frame.blur();
+      const back =
+        hostFocus instanceof HTMLElement &&
+        hostFocus !== frame &&
+        hostFocus !== document.body &&
+        hostFocus.isConnected
+          ? hostFocus
+          : null;
+      if (back) back.focus({ preventScroll: true });
+      else window.focus();
+    };
     const onFocusIn = (): void => {
       if (document.activeElement !== frame) hostFocus = document.activeElement;
+      else reclaim();
     };
     const onBlur = (): void => {
-      setTimeout(() => {
-        if (this.frame !== frame || document.activeElement !== frame) return;
-        const back = hostFocus instanceof HTMLElement && hostFocus !== frame && hostFocus.isConnected ? hostFocus : null;
-        if (back) back.focus({ preventScroll: true });
-        else window.focus();
-      }, 0);
+      reclaim();
+      setTimeout(reclaim, 0);
     };
-    document.addEventListener('focusin', onFocusIn);
+    const onFrameLoad = (): void => {
+      try {
+        frame.contentWindow?.addEventListener('focusin', reclaim, true);
+      } catch {
+        // ignore
+      }
+      reclaim();
+    };
+    document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('blur', onBlur);
+    frame.addEventListener('load', onFrameLoad);
     this.focusGuard = () => {
-      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusin', onFocusIn, true);
       window.removeEventListener('blur', onBlur);
+      frame.removeEventListener('load', onFrameLoad);
+      try {
+        frame.contentWindow?.removeEventListener('focusin', reclaim, true);
+      } catch {
+        // ignore
+      }
     };
   }
 
   private teardownFrame(): void {
     this.focusGuard?.();
     this.focusGuard = null;
+    this.lastP1MouseX = -1;
+    this.lastP1MouseY = -1;
+    this.lastP1MouseDown = false;
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     if (this.statusTimer !== null) clearInterval(this.statusTimer);
     this.statusTimer = null;
+    if (this.cancelWait) {
+      const cancel = this.cancelWait;
+      this.cancelWait = null;
+      cancel(new Error('Hod1Runtime: stopped during start()'));
+    }
     this.audioUnsub?.();
     this.audioUnsub = null;
     try {

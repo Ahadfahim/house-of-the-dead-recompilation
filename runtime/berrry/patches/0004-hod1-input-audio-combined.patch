@@ -1,0 +1,2981 @@
+diff --git a/docs/re-notes/README.md b/docs/re-notes/README.md
+index 506138a89..3e4743b99 100644
+--- a/docs/re-notes/README.md
++++ b/docs/re-notes/README.md
+@@ -67,6 +67,7 @@ room have to share a wall clock: [blobby-volley.md](blobby-volley.md).
+ | Half-Life: Uplink | [half-life-uplink.md](half-life-uplink.md) |
+ | Heroes of Might and Magic III (demo) | [heroes3-demo.md](heroes3-demo.md) |
+ | Heroes of Might and Magic II (demo) | [heroes2-demo.md](heroes2-demo.md) |
++| The House of the Dead (1998 PC, real two-player input proof) | [house-of-the-dead.md](house-of-the-dead.md) |
+ | Hitman: Codename 47 demo | [hitman-demo.md](hitman-demo.md) |
+ | Taipei (Entertainment Pack) | [taipei.md](taipei.md) |
+ | Microsoft Hearts Network (Win16) | [mshearts16.md](mshearts16.md) |
+diff --git a/docs/re-notes/house-of-the-dead.md b/docs/re-notes/house-of-the-dead.md
+new file mode 100644
+index 000000000..54ee9e986
+--- /dev/null
++++ b/docs/re-notes/house-of-the-dead.md
+@@ -0,0 +1,66 @@
++# The House of the Dead (1998 PC)
++
++The `hod1` app runs the user's original `THOTD.EXE` at preferred image base
++`0x400000`. Its files must already be mounted under
++`test/binaries/candidates/hod1/`; game assets are not distributed here.
++`lib/hod1-gamebios.js` answers GAMEBIOS input and overlays only the guest VFS
++copy of `THOTD.CFG` with devices 5/6 and free play. It does not change the
++original executable or configuration on disk.
++
++## Reproduce actual two-player gameplay
++
++Start `node tools/dev-server.js --port=8097` (add `--isolate` to test shared
++input), then run:
++
++```powershell
++node tools/hod1-two-player-proof.js http://127.0.0.1:8097 C:/private-evidence/hod1-new-run
++```
++
++The output directory must be new. The script uses the installed Chrome and
++the repository's Puppeteer dependency; `CHROME` may select another installed
++Chrome executable. It writes private game screenshots, console output and
++`result.json` outside version control. It records hashes of the EXE response
++and the WASM bytes actually compiled, and compares them to local inputs.
++Use a dedicated local server with matching source/build and no other input
++driver for this test. The navigation assumes the default 640x480 game mode.
++
++The front-end mouse path is: click the title centre, move to the canvas top
++left, move to `(0.5,0.46)`, then click Arcade. Keyboard-only navigation in the
++old ignored validator stayed in attract mode. A screenshot saying
++“Press SPACE to skip Demo” is not joined-player acceptance.
++
++P1 starts with Arcade. P2 joins on a fresh **trigger** edge:
++`hod1Input.shoot(2, x, y)`. GAMEBIOS **START** opens the pause menu; another
++START confirms Continue. Reload is an off-screen trigger:
++`hod1Input.reload(slot)`. Aim updates on shots, not continuously.
++The proof checks real player state, health, per-player ammunition consumption,
++distinct shot coordinates, individual reload and pause/resume. It exercises
++direct input for P1 and window `postMessage` input for P2, including on
++non-isolated pages. It is an opt-in game acceptance tool, not an asset-free
++unit test or a Discord/network multiplayer test.
++
++## Guest fields and provenance
++
++All addresses below are original guest VAs for this executable. Player objects
++start at `0xd9f058 + p*0xcc`, aim records at `0xd9f5e0 + p*0x1c`.
++
++| Field | Location | Evidence |
++|---|---|---|
++| Player state | object `+4`, dword | `0x436d0b` stores the next state; observed 9 before join and 5 in live play |
++| Flags | object `+8`, byte | `0x436752..0x43675c` ORs bit 1 after a shot; this is **not health** |
++| Current / maximum health | object `+0x10` / `+0x14`, dwords | `0x435664..0x43567a` copies configured player health into these fields; `0x434d04` tests current health against zero |
++| Ammunition | object `+0x41`, byte | `0x436734..0x436738` decrements it on a shot |
++| Aim / last shot | aim `+0,+2` / `+4,+6`, signed words | `0x43629c` gun input path; `0x436714..0x436717` consumes shot coordinates |
++| Pause menu open | `0x5cd358`, dword | `0x41ae5c..0x41ae69` tests it; `0x41afc7` clears it on Continue |
++| GAMEBIOS guns | `0xc721b0 + g*0x18` | X/Y at `+0/+4`, raw X/Y at `+8/+12`, current/previous buttons at `+16/+20` |
++
++The earlier scratch validator's `life=object+8` and `paused=0x5cd35c` labels
++were incorrect. Do not use them to assess gameplay.
++
++Re-derive the health/flags and pause findings with:
++
++```powershell
++node tools/disasm_fn.js test/binaries/candidates/hod1/THOTD.EXE 43557c 110 --linear
++node tools/disasm_fn.js test/binaries/candidates/hod1/THOTD.EXE 4366ff 45 --linear
++node tools/disasm_fn.js test/binaries/candidates/hod1/THOTD.EXE 41adf0 170 --linear
++```
+diff --git a/docs/source-parts.md b/docs/source-parts.md
+index 2168c9409..b90235755 100644
+--- a/docs/source-parts.md
++++ b/docs/source-parts.md
+@@ -50,6 +50,7 @@
+ | `09a7g-video-icm.wat` | Installable Compression Manager (ICOpen/ICDecompress/ICGetInfo…) over the built-in 09a7e decoders, by fourcc |
+ | `09a7h-video-mciavi.wat` | MCI `avivideo` device for `mciSendString`: open/play [wait]/stop/seek/put/window/status, decode on the guest clock, PCM audio via waveOut, MM_MCINOTIFY; a parked `play wait` re-enters its thunk once per turn |
+ | `09a7i-video-mciwnd.wat` | MCIWnd (`MCIWndCreateA`, WAT-native wndproc `0xFFFF0006`): MCIWNDM_*/MCI_* messages turned into command strings for the 09a7h device, NOTIFYMODE to the parent |
++| `09a7j-gamebios.wat` | Sega GAMEBIOS.DLL light-gun driver (The House of the Dead, 1998 PC): all 30 `__cdecl` exports as built-ins forwarding to the `gamebios_call` host import, backed by `lib/hod1-gamebios.js` |
+ | `09a8-handlers-directx.wat` | DirectX handlers — DirectDraw, DirectSound, DirectInput; COM vtable dispatch through the thunk zone, and the `DxObject` record declaration |
+ | `09a8b-handlers-opengl.wat` | OpenGL 1.x / WGL frontend: one ABI bridge lowering the measured Quake II GL/WGL set to the generic GPU backend |
+ | `09a8c-gl-encoder.wat` | Native GL command records, immediate primitive normalization, buffer growth, and synchronous barriers |
+diff --git a/index.html b/index.html
+index 67b163d65..0c01909be 100644
+--- a/index.html
++++ b/index.html
+@@ -2083,6 +2083,7 @@ Resource-aware Win98 emulator
+       "lib/zip-mount.js",
+       "lib/iso9660.js",
+       "lib/cdrom.js",
++      "lib/cd-track-files.js",
+       "lib/media-sniff.js",
+       "lib/media-library.js",
+       "lib/media-import.js",
+@@ -2090,6 +2091,7 @@ Resource-aware Win98 emulator
+       "lib/media-import-ui.js",
+       "lib/shutdown.js",
+       "lib/shell-link.js",
++      "lib/hod1-gamebios.js",
+       "lib/browser-shell.js",
+       "lib/pe.js",
+       "lib/process-boot.js",
+@@ -2106,6 +2108,7 @@ Resource-aware Win98 emulator
+       "lib/font-substitutions.js",
+       "lib/vendor/webaudio-tinysynth.js",
+       "lib/audio-worklet-host.js",
++      "lib/audio-output.js",
+       "lib/host-audio.js",
+       "lib/host-window.js",
+       "lib/gpu-backend.js",
+diff --git a/lib/apps.js b/lib/apps.js
+index 57932cac1..020ff4a42 100644
+--- a/lib/apps.js
++++ b/lib/apps.js
+@@ -3007,6 +3007,18 @@
+         files: [],
+         localFileManifest: 'test/binaries/candidates/hod1/.wine-assembly-browser.json',
+         requiredFiles: true,
++        hod1Gamebios: { p1: 5, p2: 6, freePlay: true },
++        // The game plays CD-DA tracks 2-12 through MCI cdaudio ("set cdaudio
++        // time format tmsf", "play cdaudio from N to N+1"); the repack ships
++        // them as Music/TrackNN.ogg, and track 1 was the data track.
++        cdAudio: {
++          trackFiles: 'test/binaries/candidates/hod1/Music/Track%02d.ogg',
++          firstTrack: 1,
++          lastTrack: 12,
++          dataTracks: [1],
++          drive: 'D',
++          volumeLabel: 'HOTD',
++        },
+       },
+       generally: {
+         exe: generallyRoot + 'GeneRally.exe',
+diff --git a/lib/audio-output.js b/lib/audio-output.js
+new file mode 100644
+index 000000000..ac4b58c7a
+--- /dev/null
++++ b/lib/audio-output.js
+@@ -0,0 +1,115 @@
++// One capturable output carrying all guest audio, for an embedding page that
++// wants to record or stream what the game plays.
++//
++// lib/host-audio.js mixes every source into one master GainNode per
++// AudioContext: DirectSound and waveOut voices (wave bus), MIDI (MIDI bus) and
++// MCI cdaudio (the CD line, set by the aux CD volume). The master already
++// applies the guest's mixer master volume and then feeds the speakers. host-audio calls
++// WineAudioOutput._register(ac, master) the moment it creates that node, which
++// is just before the first sample is scheduled, so a listener that connects
++// synchronously misses nothing.
++//
++//   WineAudioOutput.getContext()      -> AudioContext | null (latest live one)
++//   WineAudioOutput.getOutputNode()   -> AudioNode | null; connect() from it
++//   WineAudioOutput.onOutput(cb)      -> unsubscribe(); cb({ context, node })
++//                                        now if one exists, and for each new one
++//   WineAudioOutput.whenReady()       -> Promise<{ context, node }>
++//   WineAudioOutput.getMediaStream()  -> MediaStream of the same mix (one
++//                                        MediaStreamAudioDestinationNode per
++//                                        context), e.g. for MediaRecorder
++//   WineAudioOutput.setMonitor(bool)  -> keep or drop the speaker path; the
++//                                        capture outputs are unaffected
++//   window 'wine-audio-output' event  -> detail { context, node }
++//
++// The node is fixed for the life of its context; an app relaunch that makes a
++// new context fires onOutput again.
++
++(function () {
++  'use strict';
++  const outputs = []; // { context, node, stream }
++  const listeners = new Set();
++  let monitor = true;
++
++  const live = item => item && item.context && item.context.state !== 'closed';
++  const latest = () => {
++    for (let i = outputs.length - 1; i >= 0; i--) if (live(outputs[i])) return outputs[i];
++    return null;
++  };
++  const view = item => item ? { context: item.context, node: item.node } : null;
++
++  const speakerPath = (item, on) => {
++    const ac = item.context;
++    // host-audio feeds the speakers master -> analyser -> destination when it
++    // could make the analyser, master -> destination otherwise.
++    const tail = ac._wineMasterAnalyser || item.node;
++    try {
++      if (on) tail.connect(ac.destination);
++      else tail.disconnect(ac.destination);
++    } catch (_) {}
++  };
++
++  const api = {
++    _register(context, node) {
++      if (!context || !node) return;
++      if (outputs.some(item => item.context === context)) return;
++      for (let i = outputs.length - 1; i >= 0; i--) if (!live(outputs[i])) outputs.splice(i, 1);
++      const item = { context, node, stream: null };
++      outputs.push(item);
++      if (!monitor) speakerPath(item, false);
++      const detail = view(item);
++      for (const cb of Array.from(listeners)) {
++        try { cb(detail); } catch (error) { console.warn('[audio-output] listener failed', error); }
++      }
++      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' &&
++          typeof CustomEvent === 'function') {
++        window.dispatchEvent(new CustomEvent('wine-audio-output', { detail }));
++      }
++    },
++    getContext() {
++      const item = latest();
++      return item ? item.context : null;
++    },
++    getOutputNode() {
++      const item = latest();
++      return item ? item.node : null;
++    },
++    outputs() {
++      return outputs.filter(live).map(view);
++    },
++    onOutput(cb) {
++      if (typeof cb !== 'function') throw new TypeError('WineAudioOutput.onOutput needs a function');
++      listeners.add(cb);
++      const item = latest();
++      if (item) {
++        try { cb(view(item)); } catch (error) { console.warn('[audio-output] listener failed', error); }
++      }
++      return () => listeners.delete(cb);
++    },
++    whenReady() {
++      const item = latest();
++      if (item) return Promise.resolve(view(item));
++      return new Promise(resolve => {
++        const off = api.onOutput(detail => { off(); resolve(detail); });
++      });
++    },
++    getMediaStream() {
++      const item = latest();
++      if (!item || typeof item.context.createMediaStreamDestination !== 'function') return null;
++      if (!item.stream) {
++        const dest = item.context.createMediaStreamDestination();
++        item.node.connect(dest);
++        item.stream = dest;
++      }
++      return item.stream.stream;
++    },
++    setMonitor(on) {
++      const next = !!on;
++      if (next === monitor) return;
++      monitor = next;
++      for (const item of outputs) if (live(item)) speakerPath(item, monitor);
++    },
++  };
++
++  if (typeof module !== 'undefined' && module.exports) module.exports = api;
++  if (typeof globalThis !== 'undefined') globalThis.WineAudioOutput = api;
++})();
+diff --git a/lib/browser-shell.js b/lib/browser-shell.js
+index 4dea0a093..02a970458 100644
+--- a/lib/browser-shell.js
++++ b/lib/browser-shell.js
+@@ -3413,7 +3413,23 @@
+       // without forcing hundreds of megabytes of music through loadFiles().
+       // Fetch the tiny table of contents now; each raw audio BIN remains a
+       // promise owned by CdRom and is fetched only when MCI plays that track.
+-      if (app.cdAudio) {
++      // A repack that ships one compressed file per track (cdAudio.trackFiles,
++      // lib/cd-track-files.js) mounts from those files' headers instead.
++      if (app.cdAudio && app.cdAudio.trackFiles) {
++        const vfs = wine._helpCtx && wine._helpCtx.vfs;
++        if (!vfs || typeof CdTrackFiles === 'undefined') {
++          throw new Error(`${sel}: CD audio support is not loaded`);
++        }
++        const disc = await CdTrackFiles.mountFromConfig(vfs, app.cdAudio,
++          CdTrackFiles.browserIo(location.href, url => WineAssembly.fetchAssetBytes(url)));
++        log.textContent += `Mounted ${disc.root} CD audio from track files ` +
++          `(${disc.audioTracks.length} audio tracks${disc.missingTracks.length
++            ? `, missing ${disc.missingTracks.join(',')}` : ''})\n`;
++        // The music is 44.1 kHz; open the shared AudioContext at that rate
++        // now rather than at the rate of the game's first sound buffer.
++        if (typeof wine.markAudioRequested === 'function') wine.markAudioRequested();
++        if (typeof wine.primeAudio === 'function') wine.primeAudio();
++      } else if (app.cdAudio) {
+         const vfs = wine._helpCtx && wine._helpCtx.vfs;
+         if (!vfs || typeof CdRom === 'undefined') {
+           throw new Error(`${sel}: CD audio support is not loaded`);
+@@ -3600,6 +3616,13 @@
+         // when they have one.
+         applyTouchPatches(app, wine._helpCtx && wine._helpCtx.vfs, log);
+         await applyQuakeConfigDefaults(app, wine._helpCtx && wine._helpCtx.vfs);
++        if (app.hod1Gamebios && window.Hod1Gamebios && wine._helpCtx && wine._helpCtx.vfs) {
++          const opts = typeof app.hod1Gamebios === 'object' ? app.hod1Gamebios : { freePlay: true };
++          const info = window.Hod1Gamebios.applyConfigOverlay(wine._helpCtx.vfs, opts);
++          if (info && info.applied && log) {
++            log.textContent += `[hod1-gamebios] ${info.path}: P1=${info.p1} P2=${info.p2} freePlay=${info.freePlay}\n`;
++          }
++        }
+         if (app.winver && wine.hasGuestExport('set_winver')) {
+           if (wine.threadManager && wine.threadManager.recordInheritedWasmGlobal) {
+             wine.threadManager.recordInheritedWasmGlobal('set_winver', app.winver);
+diff --git a/lib/cd-track-files.js b/lib/cd-track-files.js
+new file mode 100644
+index 000000000..9b2aa407f
+--- /dev/null
++++ b/lib/cd-track-files.js
+@@ -0,0 +1,305 @@
++// CD audio from one compressed file per track (Ogg Vorbis/Opus, or anything
++// the browser's decodeAudioData accepts), for game repacks that replaced the
++// disc's CD-DA tracks with Music/TrackNN.ogg.
++//
++// lib/cdrom.js owns the Redump CUE/BIN case, where every track is raw 44.1 kHz
++// PCM sectors. This file builds the same disc shape that lib/host-audio.js's
++// MCI cdaudio device already reads (tracks with disc sector ranges, a lead-out,
++// drive registration in the VFS), so `open cdaudio`, `status ... length track
++// N`, `play ... from/to` and positions work unchanged. Each track additionally
++// carries decodeAudio(ac), which host-audio prefers over raw sectors: the file
++// is fetched and decoded only when MCI plays that track, and the two most
++// recent decodes are kept so a looping track does not decode again.
++//
++// Track lengths must be known synchronously when the guest asks for them, so
++// mounting reads only the head and tail of each file: the Vorbis/Opus
++// identification header gives the sample rate, the last Ogg page's granule
++// position gives the sample count. Data tracks have no file; they get a fixed
++// placeholder length (config.dataTrackSeconds, default 4 s).
++
++(function () {
++  'use strict';
++
++  const SECTORS_PER_SECOND = 75;
++  const DECODE_CACHE = 2;
++
++  const readU32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
++  // Granule positions are int64; a track length fits comfortably in 2^53.
++  const readGranule = (b, o) => readU32(b, o) + readU32(b, o + 4) * 0x100000000;
++  const isOggPage = (b, o) => b[o] === 0x4F && b[o + 1] === 0x67 && b[o + 2] === 0x67 && b[o + 3] === 0x53;
++
++  // Sample rate and stream serial from the first Ogg page (Vorbis or Opus).
++  function oggStreamInfo(head) {
++    const b = head instanceof Uint8Array ? head : new Uint8Array(head || 0);
++    if (b.length < 28 || !isOggPage(b, 0)) return null;
++    const segments = b[26];
++    const payload = 27 + segments;
++    if (b.length < payload + 19) return null;
++    const serial = readU32(b, 14);
++    const vorbis = b[payload] === 1 && String.fromCharCode(...b.subarray(payload + 1, payload + 7)) === 'vorbis';
++    if (vorbis) {
++      return { codec: 'vorbis', serial, channels: b[payload + 11], rate: readU32(b, payload + 12), preSkip: 0 };
++    }
++    if (String.fromCharCode(...b.subarray(payload, payload + 8)) === 'OpusHead') {
++      // Opus granules always count 48 kHz samples, including the pre-skip.
++      return { codec: 'opus', serial, channels: b[payload + 9], rate: 48000,
++        preSkip: b[payload + 10] | (b[payload + 11] << 8) };
++    }
++    return null;
++  }
++
++  // Duration in seconds from a file's head (first page) and tail (enough
++  // bytes to contain its last page; 64 KiB always does). Null if unknown.
++  function oggDurationSeconds(head, tail) {
++    const info = oggStreamInfo(head);
++    if (!info || !info.rate) return null;
++    const t = tail instanceof Uint8Array ? tail : new Uint8Array(tail || 0);
++    for (let o = t.length - 27; o >= 0; o--) {
++      if (!isOggPage(t, o) || t[o + 4] !== 0) continue;
++      if (readU32(t, o + 14) !== info.serial) continue;
++      const granule = readGranule(t, o + 6);
++      // -1 marks a page on which no packet ends; keep looking backwards.
++      if (granule >= 0xFFFFFFFFFFFF0000) continue;
++      const samples = Math.max(0, granule - info.preSkip);
++      return samples / info.rate;
++    }
++    return null;
++  }
++
++  // "Music/Track%02d.ogg" / "Track{NN}.ogg" / "Track{N}.ogg" -> one track's path.
++  function trackPath(pattern, number) {
++    const n = Number(number);
++    if (!Number.isFinite(n) || n <= 0) return '';
++    if (pattern && typeof pattern === 'object') {
++      const direct = pattern[n] ?? pattern[String(n)] ?? pattern[String(n).padStart(2, '0')];
++      return direct ? String(direct) : '';
++    }
++    return String(pattern)
++      .replace(/%0(\d)d/g, (_, width) => String(n).padStart(Number(width), '0'))
++      .replace(/%d/g, String(n))
++      .replace(/\{NN\}/g, String(n).padStart(2, '0'))
++      .replace(/\{N\}/g, String(n));
++  }
++
++  // Attach a disc to `vfs` from a track list:
++  //   tracks: [{ number, audio, seconds, url?, load?: () => bytes|Promise }]
++  // Track numbers must be continuous. Audio tracks need `load` to play.
++  function mountTrackFiles(vfs, opts = {}) {
++    if (!vfs) throw new Error('cd-track-files: a VFS is required');
++    const drive = String(opts.drive || 'D').replace(/:$/, '').toUpperCase();
++    if (!/^[A-Z]$/.test(drive)) throw new Error(`cd-track-files: invalid drive letter "${opts.drive}"`);
++    const list = (opts.tracks || []).slice().sort((a, b) => a.number - b.number);
++    if (!list.length) throw new Error('cd-track-files: no tracks');
++    const decoded = []; // [{ track, ac, promise }] most recent last
++    const tracks = [];
++    let cursor = 0;
++    for (let i = 0; i < list.length; i++) {
++      const spec = list[i];
++      if (i && spec.number !== list[i - 1].number + 1) {
++        throw new Error('cd-track-files: track numbers must be continuous');
++      }
++      const sectors = Math.max(1, Math.round((Number(spec.seconds) || 0) * SECTORS_PER_SECOND));
++      const isAudio = !!spec.audio;
++      let loaded = null;
++      const track = {
++        number: spec.number,
++        type: isAudio ? 'AUDIO' : 'MODE1/2048',
++        isAudio,
++        file: spec.url || '',
++        url: spec.url || '',
++        index0Sector: 0,
++        index1Sector: 0,
++        pregapSectors: 0,
++        discFileStartSector: cursor,
++        discStartSector: cursor,
++        playableSectors: sectors,
++        discEndSector: cursor + sectors,
++        seconds: Number(spec.seconds) || 0,
++        load() {
++          if (!isAudio || typeof spec.load !== 'function') {
++            return Promise.reject(new Error(`cd-track-files: track ${spec.number} has no audio file`));
++          }
++          if (!loaded) {
++            loaded = Promise.resolve(spec.load()).then(value =>
++              value instanceof Uint8Array ? value : new Uint8Array(value || 0))
++              .catch(error => { loaded = null; throw error; });
++          }
++          return loaded;
++        },
++        // Decode the whole track at the context's rate. The encoded bytes are
++        // released once decoded; the AudioBuffer is what stays cached.
++        decodeAudio(ac) {
++          if (!ac || typeof ac.decodeAudioData !== 'function') {
++            return Promise.reject(new Error('cd-track-files: no AudioContext to decode with'));
++          }
++          const hit = decoded.findIndex(item => item.track === track && item.ac === ac);
++          if (hit >= 0) {
++            const [item] = decoded.splice(hit, 1);
++            decoded.push(item);
++            return item.promise;
++          }
++          const promise = track.load().then(bytes => {
++            loaded = null;
++            // decodeAudioData detaches its argument; hand it a private copy.
++            const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
++            return new Promise((resolve, reject) => {
++              const p = ac.decodeAudioData(copy, resolve, reject);
++              if (p && typeof p.then === 'function') p.then(resolve, reject);
++            });
++          });
++          const item = { track, ac, promise };
++          decoded.push(item);
++          promise.catch(() => {
++            const at = decoded.indexOf(item);
++            if (at >= 0) decoded.splice(at, 1);
++          });
++          while (decoded.length > DECODE_CACHE) decoded.shift();
++          return promise;
++        },
++      };
++      tracks.push(track);
++      cursor += sectors;
++    }
++    const disc = {
++      drive,
++      root: drive + ':\\',
++      tracks,
++      firstTrack: tracks[0].number,
++      lastTrack: tracks[tracks.length - 1].number,
++      leadOutSector: cursor,
++      volumeLabel: String(opts.volumeLabel || 'AUDIO_CD'),
++      source: 'track-files',
++    };
++    disc.track = number => tracks.find(track => track.number === Number(number)) || null;
++    disc.audioTracks = tracks.filter(track => track.isAudio);
++    // Fetch and decode ahead of play, e.g. the track a game is about to loop.
++    disc.prefetch = (number, ac) => {
++      const track = disc.track(number);
++      if (track && track.isAudio && ac) track.decodeAudio(ac).catch(() => {});
++    };
++
++    if (!vfs.cdAudioDrives) vfs.cdAudioDrives = new Map();
++    vfs.cdAudioDrives.set(drive.toLowerCase(), disc);
++    if (!vfs.driveTypes) vfs.driveTypes = new Map();
++    vfs.driveTypes.set(drive.toLowerCase(), 5); // DRIVE_CDROM
++    if (!vfs.volumeLabels) vfs.volumeLabels = new Map();
++    if (!vfs.volumeLabels.has(drive.toLowerCase())) {
++      vfs.volumeLabels.set(drive.toLowerCase(), disc.volumeLabel);
++    }
++    if (vfs.dirs) vfs.dirs.add(disc.root.toLowerCase());
++    return disc;
++  }
++
++  // Build and mount a disc from an app's cdAudio config:
++  //   { trackFiles: 'dir/Track%02d.ogg', firstTrack: 1, lastTrack: 12,
++  //     dataTracks: [1], dataTrackSeconds: 4, drive: 'D', volumeLabel }
++  // `io` abstracts the host: resolve(path) -> url, probe(url) -> Promise<{
++  // head, tail }> (or null when the file is missing), load(url) -> bytes.
++  async function mountFromConfig(vfs, config, io) {
++    const first = Number(config.firstTrack || 1);
++    const last = Number(config.lastTrack || first);
++    const dataTracks = new Set((config.dataTracks || []).map(Number));
++    const dataSeconds = Number(config.dataTrackSeconds || 4);
++    const specs = [];
++    for (let number = first; number <= last; number++) {
++      if (dataTracks.has(number)) {
++        specs.push({ number, audio: false, seconds: dataSeconds });
++        continue;
++      }
++      const rawPath = trackPath(config.trackFiles, number);
++      if (!rawPath) {
++        specs.push({ number, audio: false, seconds: dataSeconds, missing: true });
++        continue;
++      }
++      const url = io.resolve(rawPath);
++      specs.push({ number, audio: true, url, load: () => io.load(url) });
++    }
++    await Promise.all(specs.filter(spec => spec.audio).map(async spec => {
++      const probe = await io.probe(spec.url).catch(() => null);
++      const seconds = probe ? oggDurationSeconds(probe.head, probe.tail) : null;
++      if (seconds == null) {
++        // Missing or not Ogg: keep the track number so later tracks do not
++        // shift, but make it a short silent data track.
++        spec.audio = false;
++        spec.seconds = dataSeconds;
++        spec.missing = true;
++      } else spec.seconds = seconds;
++    }));
++    const disc = mountTrackFiles(vfs, { drive: config.drive || 'D', volumeLabel: config.volumeLabel, tracks: specs });
++    disc.missingTracks = specs.filter(spec => spec.missing).map(spec => spec.number);
++    return disc;
++  }
++
++  // Browser io for mountFromConfig: two small Range requests per track.
++  function browserIo(baseUrl, loadBytes) {
++    const base = baseUrl || (typeof location !== 'undefined' ? location.href : '');
++    const range = async (url, start, end) => {
++      const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
++      if (!res.ok) throw new Error(`cd-track-files: GET ${url} -> ${res.status}`);
++      const bytes = new Uint8Array(await res.arrayBuffer());
++      const m = /\/(\d+)\s*$/.exec(res.headers.get('Content-Range') || '');
++      const size = m ? Number(m[1]) : (res.status === 200 ? bytes.length : NaN);
++      return { bytes, size, whole: res.status === 200 };
++    };
++    return {
++      resolve: path => path ? new URL(path, base).href : '',
++      load: url => (loadBytes ? loadBytes(url) : fetch(url).then(res => {
++        if (!res.ok) throw new Error(`cd-track-files: GET ${url} -> ${res.status}`);
++        return res.arrayBuffer();
++      })),
++      async probe(url) {
++        if (!url) return null;
++        if (String(url).startsWith('blob:')) {
++          const raw = await this.load(url);
++          const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw || 0);
++          if (!bytes.length) return null;
++          return {
++            head: bytes.subarray(0, Math.min(8192, bytes.length)),
++            tail: bytes.subarray(Math.max(0, bytes.length - 65536)),
++          };
++        }
++        const head = await range(url, 0, 8191);
++        if (head.whole || !Number.isFinite(head.size) || head.size <= head.bytes.length) {
++          return { head: head.bytes, tail: head.bytes.subarray(Math.max(0, head.bytes.length - 65536)) };
++        }
++        const tail = await range(url, Math.max(0, head.size - 65536), head.size - 1);
++        return { head: head.bytes, tail: tail.bytes };
++      },
++    };
++  }
++
++  // Node io (the CLI harness): files on disk.
++  function nodeIo(resolvePath) {
++    const fs = require('fs');
++    return {
++      resolve: resolvePath,
++      load: file => fs.promises.readFile(file),
++      async probe(file) {
++        if (!fs.existsSync(file)) return null;
++        const fd = fs.openSync(file, 'r');
++        try {
++          const size = fs.fstatSync(fd).size;
++          const head = Buffer.alloc(Math.min(8192, size));
++          fs.readSync(fd, head, 0, head.length, 0);
++          const tailLength = Math.min(65536, size);
++          const tail = Buffer.alloc(tailLength);
++          fs.readSync(fd, tail, 0, tailLength, size - tailLength);
++          return { head: new Uint8Array(head), tail: new Uint8Array(tail) };
++        } finally { fs.closeSync(fd); }
++      },
++    };
++  }
++
++  const api = {
++    SECTORS_PER_SECOND,
++    oggStreamInfo,
++    oggDurationSeconds,
++    trackPath,
++    mountTrackFiles,
++    mountFromConfig,
++    browserIo,
++    nodeIo,
++  };
++  if (typeof module !== 'undefined' && module.exports) module.exports = api;
++  if (typeof window !== 'undefined') window.CdTrackFiles = api;
++})();
+diff --git a/lib/dll-registry.js b/lib/dll-registry.js
+index 811b4f657..4b32e274d 100644
+--- a/lib/dll-registry.js
++++ b/lib/dll-registry.js
+@@ -88,8 +88,10 @@ const APP_LOCAL_DLLS = [
+   // not loaded as the real PE traps on its first call (Arcanum's
+   // _AIL_quick_startup@20).
+   'mss32.dll', 'binkw32.dll',
+-  // Sega's light-gun BIOS beside The House of the Dead (1998 PC).
+-  'gamebios.dll',
++  // Sega's light-gun BIOS beside The House of the Dead (1998 PC) is answered
++  // by src/09a7j-gamebios.wat + lib/hod1-gamebios.js rather than loaded as a
++  // real PE, since the retail DLL probes an ISA light-gun card with ring-3
++  // IN/OUT and reports 0 guns when no hardware card is present.
+   // Microsoft Interactive Music 2.5 (the AudioActive engine and its software
+   // synthesizer) and the AudioMan mixer under it, shipped beside LithTech
+   // games. Blood 2's ima.dll imports the first two and is itself
+diff --git a/lib/hod1-gamebios.js b/lib/hod1-gamebios.js
+new file mode 100644
+index 000000000..5bb21d126
+--- /dev/null
++++ b/lib/hod1-gamebios.js
+@@ -0,0 +1,472 @@
++// Sega GAMEBIOS light guns for The House of the Dead (1998 PC, THOTD.EXE),
++// answered by the host instead of the real gamebios.dll.
++//
++// The real DLL drives an ISA light-gun card with ring-3 IN/OUT and finds no
++// card here, so the game falls back to the mouse. THOTD statically imports
++// four of its 30 exports (gbInitDeviceDriver, gblGetButtonStatus,
++// gblGetCursorPosition, gblSetScreenMode, all __cdecl). src/09a7j-gamebios.wat
++// gives all 30 a built-in handler that forwards to the one host import
++// `gamebios_call(fn, a0, a1, a2)`; fn is the export's ordinal, and pointer
++// arguments arrive already translated to linear-memory addresses (0 = NULL).
++// This file is everything behind that import:
++//
++//   * an INPUT BLOCK, an Int32Array the page (or a worker) writes. It sits on
++//     a SharedArrayBuffer when the page is cross-origin isolated, so any agent
++//     holding it can write it in place; otherwise it is a plain ArrayBuffer and
++//     remote writers reach it by postMessage (connect/listen below).
++//   * the WRITER, `hod1Input.set(slot, { x, y, trigger, start, offscreen })`.
++//     It only ever increments press/release counters and fills a small ring of
++//     press positions, so a press and release that both land between two game
++//     polls are still counted.
++//   * the DEVICE, which keeps the reader's own copy of what it has consumed and
++//     turns the counters into the poll sequence THOTD needs (GAMEBIOS_SPEC
++//     section 3.4): a shot is a poll with bit0 set whose previous poll returned
++//     exactly 0, the position is asked for synchronously on that poll, START is
++//     a one-poll pulse (held START blocks trigger edges), and a value of 0 is
++//     always reported between two edges.
++//   * the THOTD.CFG overlay: P1 device = 5 (Lightgun 1), P2 = 6 (Lightgun 2),
++//     free play on, applied to the guest's VFS copy only.
++
++(function (root) {
++  'use strict';
++
++  // ---- input block layout (Int32 words) -----------------------------------
++  const MAGIC = 0x31444f48;          // 'HOD1'
++  const VERSION = 1;
++  const H_MAGIC = 0, H_VERSION = 1, H_SEQ = 2, H_CONNECTED = 3;
++  const HEADER_WORDS = 4;
++  const RING = 8;                    // press positions kept per gun
++  // Per gun, from its base:
++  const G_BUTTONS = 0;               // live: bit0 trigger, bit1 start
++  const G_X = 1, G_Y = 2;            // live aim, 12.20 fixed-point fraction of the view
++  const G_OFF = 3;                   // live off-screen flag
++  const G_TP = 4, G_TR = 5;          // trigger press / release counters
++  const G_SP = 6, G_SR = 7;          // start press / release counters
++  const G_RING = 8;                  // RING records of { x, y, off }
++  const GUN_WORDS = G_RING + RING * 3;
++  const BLOCK_WORDS = HEADER_WORDS + 2 * GUN_WORDS;
++  const FIX = 1 << 20;
++  // Half a pixel at 640 is 1/1280 of the view; fixed-point error is far below
++  // that, but a floor() of 0.9 * 640 must still land on 576, not 575.
++  const PIXEL_EPSILON = 1e-3;
++
++  const gunBase = gun => HEADER_WORDS + gun * GUN_WORDS;
++
++  function canShare() {
++    return typeof SharedArrayBuffer !== 'undefined' &&
++      typeof globalThis !== 'undefined' && globalThis.crossOriginIsolated === true;
++  }
++
++  // An input block. `shared` defaults to "when cross-origin isolated"; pass a
++  // `buffer` to wrap one that another agent created.
++  function createBlock(opts) {
++    opts = opts || {};
++    let buffer = opts.buffer;
++    if (!buffer) {
++      const shared = opts.shared === undefined ? canShare() : !!opts.shared;
++      buffer = shared ? new SharedArrayBuffer(BLOCK_WORDS * 4) : new ArrayBuffer(BLOCK_WORDS * 4);
++    }
++    const i32 = new Int32Array(buffer, 0, BLOCK_WORDS);
++    if (i32[H_MAGIC] !== MAGIC) {
++      i32[H_VERSION] = VERSION;
++      i32[H_CONNECTED] = 3;          // both guns are always connected
++      i32[H_MAGIC] = MAGIC;
++    }
++    const shared = typeof SharedArrayBuffer !== 'undefined' && buffer instanceof SharedArrayBuffer;
++    return { buffer, i32, shared };
++  }
++
++  // Atomics on a shared block, plain access otherwise (Atomics also works on a
++  // non-shared Int32Array, so one code path serves both).
++  const load = (i32, i) => Atomics.load(i32, i);
++  const store = (i32, i, v) => Atomics.store(i32, i, v | 0);
++  const bump = (i32, i) => Atomics.add(i32, i, 1);
++
++  const toFix = v => {
++    const n = Number(v);
++    if (!Number.isFinite(n)) return null;
++    return Math.max(-2047 * FIX, Math.min(2047 * FIX, Math.round(n * FIX)));
++  };
++
++  // ---- writer --------------------------------------------------------------
++  function createInput(block, opts) {
++    opts = opts || {};
++    block = block || createBlock();
++    const i32 = block.i32;
++    const remotes = new Set();
++
++    function publish() {
++      if (block.shared || !remotes.size) return;
++      const snapshot = new Int32Array(i32);
++      for (const post of remotes) {
++        try { post({ type: 'hod1-input-block', words: snapshot }); } catch (_) {}
++      }
++    }
++
++    function set(slot, state) {
++      const gun = (slot | 0) - 1;
++      if (gun !== 0 && gun !== 1) throw new RangeError('hod1Input.set: slot must be 1 or 2');
++      state = state || {};
++      const b = gunBase(gun);
++      // Aim first, so a press below records the position given with it.
++      const fx = state.x === undefined ? null : toFix(state.x);
++      const fy = state.y === undefined ? null : toFix(state.y);
++      if (fx !== null) store(i32, b + G_X, fx);
++      if (fy !== null) store(i32, b + G_Y, fy);
++      let off = load(i32, b + G_OFF);
++      if (state.offscreen !== undefined) off = state.offscreen ? 1 : 0;
++      if ((state.x !== undefined && fx === null) || (state.y !== undefined && fy === null)) off = 1;
++      store(i32, b + G_OFF, off);
++
++      const prev = load(i32, b + G_BUTTONS);
++      let next = prev;
++      if (state.trigger !== undefined) next = state.trigger ? (next | 1) : (next & ~1);
++      if (state.start !== undefined) next = state.start ? (next | 2) : (next & ~2);
++      if ((next & 1) && !(prev & 1)) {
++        // Fill the record before publishing the count that makes it visible.
++        const n = load(i32, b + G_TP);
++        const r = b + G_RING + (n % RING) * 3;
++        store(i32, r, load(i32, b + G_X));
++        store(i32, r + 1, load(i32, b + G_Y));
++        store(i32, r + 2, off);
++        store(i32, b + G_BUTTONS, next);
++        bump(i32, b + G_TP);
++      } else if (!(next & 1) && (prev & 1)) {
++        store(i32, b + G_BUTTONS, next);
++        bump(i32, b + G_TR);
++      }
++      if ((next & 2) && !(prev & 2)) bump(i32, b + G_SP);
++      else if (!(next & 2) && (prev & 2)) bump(i32, b + G_SR);
++      store(i32, b + G_BUTTONS, next);
++      bump(i32, H_SEQ);
++      publish();
++      return api;
++    }
++
++    function get(slot) {
++      const gun = (slot | 0) - 1;
++      if (gun !== 0 && gun !== 1) throw new RangeError('hod1Input.get: slot must be 1 or 2');
++      const b = gunBase(gun);
++      const buttons = load(i32, b + G_BUTTONS);
++      return {
++        x: load(i32, b + G_X) / FIX, y: load(i32, b + G_Y) / FIX,
++        trigger: !!(buttons & 1), start: !!(buttons & 2), offscreen: !!load(i32, b + G_OFF),
++        triggerPresses: load(i32, b + G_TP), startPresses: load(i32, b + G_SP),
++      };
++    }
++
++    const api = {
++      block, buffer: block.buffer, shared: block.shared,
++      set, get,
++      // Conveniences for drivers: a whole trigger pull, an off-screen pull
++      // (reload) and a START press, each latched as one edge.
++      shoot(slot, x, y) {
++        set(slot, { x, y, offscreen: false, trigger: true });
++        return set(slot, { trigger: false });
++      },
++      reload(slot) {
++        set(slot, { offscreen: true, trigger: true });
++        return set(slot, { trigger: false });
++      },
++      pressStart(slot) {
++        set(slot, { start: true });
++        return set(slot, { start: false });
++      },
++      // postMessage fallback: forward every change to `target` (a Worker,
++      // MessagePort or window) as a block snapshot. A shared block needs none of
++      // this; hand its `buffer` over once instead.
++      connect(target, targetOrigin) {
++        const post = typeof target === 'function' ? target
++          : (target && target.postMessage && targetOrigin !== undefined)
++            ? msg => target.postMessage(msg, targetOrigin)
++            : msg => target.postMessage(msg);
++        remotes.add(post);
++        if (block.shared) post({ type: 'hod1-input-block', buffer: block.buffer });
++        else publish();
++        return () => remotes.delete(post);
++      },
++    };
++    if (opts.connect) api.connect(opts.connect);
++    return api;
++  }
++
++  // Reader side of the postMessage fallback: keep `block` in step with the
++  // messages a writer's connect() sends, and accept per-slot state messages
++  // ({ type: 'hod1-input', slot, state }) from writers that hold no block.
++  //
++  // Messages that carry an origin (window-to-window) are taken only from the
++  // origins in `opts.origins`, by default this page's own; a Worker or
++  // MessagePort message carries none and is always accepted.
++  function listen(source, block, input, opts) {
++    opts = opts || {};
++    const own = typeof location !== 'undefined' && location.origin ? [location.origin] : [];
++    const origins = new Set(opts.origins || own);
++    const onMessage = event => {
++      const msg = event && event.data;
++      if (!msg || typeof msg !== 'object') return;
++      if (event.origin && !origins.has(event.origin)) return;
++      if (msg.type === 'hod1-input-block' && msg.words && msg.words.length === BLOCK_WORDS) {
++        block.i32.set(msg.words);
++      } else if (msg.type === 'hod1-input' && input) {
++        try { input.set(msg.slot, msg.state); } catch (_) {}
++      }
++    };
++    source.addEventListener('message', onMessage);
++    return () => source.removeEventListener('message', onMessage);
++  }
++
++  // ---- device (reader, behind the host import) -------------------------------
++  const OK = 0x4F;
++  const VALID_MODES = new Set([0, 1, 2, 3, 4, 0x10, 0x11]);
++  const MODE_SIZE = { 0: [320, 200], 1: [640, 480], 0x10: [320, 240], 0x11: [640, 400] };
++  const NO_LIGHT = 0x3FF;
++
++  function createDevice(block, opts) {
++    opts = opts || {};
++    const i32 = block.i32;
++    let mode = 1;
++    const local = [0, 0, 0];
++    const debug = [0, 0, 0];
++    let clockSource = 0;
++    const perMode = new Map();
++    const modeParams = m => {
++      if (!perMode.has(m)) perMode.set(m, { sampling: 1, flashlight: 2, clock: 0,
++        ratioX: 0, ratioY: 0, centerX: 0, centerY: 0, rangeX: 0, rangeY: 0 });
++      return perMode.get(m);
++    };
++    const size = () => MODE_SIZE[mode] || [640, 480];
++    const guns = [0, 1].map(gun => {
++      const b = gunBase(gun);
++      return {
++        reported: 0,
++        // Counts consumed so far, seeded from the block so input given before
++        // the game opened the driver is not replayed into it.
++        seenTP: load(i32, b + G_TP), seenTR: load(i32, b + G_TR), seenSP: load(i32, b + G_SP),
++        shot: { x: 0, y: 0, off: 1 },
++        px: NO_LIGHT, py: NO_LIGHT,
++        feedback: [0, 0],
++        stats: { polls: 0, triggerEdges: 0, startPulses: 0, positions: 0, onScreen: 0, offScreen: 0, last: null },
++      };
++    });
++
++    function poll(gun) {
++      const g = guns[gun];
++      const b = gunBase(gun);
++      const tp = load(i32, b + G_TP), tr = load(i32, b + G_TR), sp = load(i32, b + G_SP);
++      g.stats.polls++;
++      if (g.reported === 1) {
++        if (tr > g.seenTR) { g.seenTR = Math.min(tr, g.seenTP); g.reported = 0; }
++        else if (sp > g.seenSP) g.reported = 0;      // a START edge needs a 0 first
++      } else if (g.reported === 2) {
++        g.reported = 0;                               // START is a one-poll pulse
++      } else if (tp > g.seenTP) {
++        if (tp - g.seenTP > RING) g.seenTP = tp - RING;  // older positions are gone
++        const n = g.seenTP;                           // 0-based index of this press
++        const r = b + G_RING + (n % RING) * 3;
++        g.shot = { x: load(i32, r), y: load(i32, r + 1), off: load(i32, r + 2) };
++        g.seenTP = n + 1;
++        g.seenTR = Math.max(g.seenTR, n);             // releases of earlier presses
++        g.reported = 1;
++        g.stats.triggerEdges++;
++      } else if (sp > g.seenSP) {
++        g.seenSP++;
++        g.reported = 2;
++        g.stats.startPulses++;
++      }
++      return g.reported;
++    }
++
++    // The latched press position in pixels of the current mode, top-left
++    // origin, y down; (0x3FF, 0x3FF) when the press was off-screen.
++    function position(gun) {
++      const g = guns[gun];
++      const [w, h] = size();
++      let x = NO_LIGHT, y = NO_LIGHT;
++      if (!g.shot.off) {
++        const fx = g.shot.x / FIX, fy = g.shot.y / FIX;
++        x = Math.floor(fx * w + PIXEL_EPSILON);
++        y = Math.floor(fy * h + PIXEL_EPSILON);
++        // Inside the view, the right/bottom edge is the last pixel. Outside it
++        // the value stays out of bounds, which THOTD also treats as a reload.
++        if (fx >= 0 && fx <= 1) x = Math.min(x, w - 1);
++        if (fy >= 0 && fy <= 1) y = Math.min(y, h - 1);
++      }
++      g.px = x; g.py = y;
++      g.stats.positions++;
++      if (x === NO_LIGHT && y === NO_LIGHT) g.stats.offScreen++; else g.stats.onScreen++;
++      g.stats.last = { x, y, w, h };
++      return [x, y];
++    }
++
++    let view = null;
++    const mem = () => {
++      const buffer = opts.getMemory ? opts.getMemory() : null;
++      if (!buffer) return null;
++      if (!view || view.buffer !== buffer) view = new DataView(buffer);
++      return view;
++    };
++    const put = (wa, value) => {
++      if (!wa) return;
++      const v = mem();
++      if (v) v.setInt32(wa >>> 0, value | 0, true);
++    };
++    const validGun = gun => (gun >>> 0) < 2;
++    const modeArg = m => (m === -1 ? mode : m);
++
++    // fn = the export's ordinal (GAMEBIOS_SPEC section 2).
++    function call(fn, a0, a1, a2) {
++      switch (fn) {
++        case 1: return 1;                                  // gbInitDeviceDriver: card at device 0
++        case 2: return 0x200;                              // gbGetDriverVersion
++        case 3: case 29: return 0;                         // gbSetPortAddress / gbSetInterfacePortAddress
++        case 4: return 0x100;                              // gblGetDriverVersion
++        case 5: return validGun(a0) ? poll(a0) : -1;       // gblGetButtonStatus
++        case 6: {                                          // gblGetCursorPosition(flags, &x, &y)
++          const gun = a0 & ~0xC0;
++          if (!validGun(gun)) return -1;
++          const [x, y] = position(gun);
++          put(a1, x); put(a2, y);
++          return OK;
++        }
++        case 7: return validGun(a0) ? guns[a0].px : NO_LIGHT;   // gblGetCursorPositionX
++        case 8: return validGun(a0) ? guns[a0].py : NO_LIGHT;   // gblGetCursorPositionY
++        case 9: return size()[0];                          // gblGetScreenWidth
++        case 10: return size()[1];                         // gblGetScreenHeight
++        case 11: return OK;                                // gblTriggerFlashlight
++        case 12: return OK;                                // gblTriggerFeedbackSignal
++        case 13: {                                         // gblGetDeviceStatus(gun, buf20)
++          if (!validGun(a0)) return -1;
++          const g = guns[a0];
++          put(a1, g.px); put(a1 && a1 + 4, g.py); put(a1 && a1 + 8, g.reported);
++          put(a1 && a1 + 12, g.feedback[0]); put(a1 && a1 + 16, g.feedback[1]);
++          return OK;
++        }
++        case 14: case 30:                                  // gblSetScreenMode / gblSetSupportScreenMode
++          if (!VALID_MODES.has(a0)) return -1;
++          mode = a0;
++          return OK;
++        case 15: case 16: case 23: {                       // sampling / flashlight / clock mode
++          const m = modeArg(a0);
++          if (!VALID_MODES.has(m)) return -1;
++          modeParams(m)[fn === 15 ? 'sampling' : fn === 16 ? 'flashlight' : 'clock'] = a1;
++          return OK;
++        }
++        case 17:                                           // gblSetFeedbackTiming(gun, t1, t2)
++          if (!validGun(a0)) return -1;
++          guns[a0].feedback = [a1 | 0, a2 | 0];
++          return OK;
++        case 18: clockSource = a0 | 0; return OK;          // gblSetClockSource
++        case 19: local[0] = a0; local[1] = a1; local[2] = a2; return OK;   // gblSetLocalStatus
++        case 20: debug[0] = a0; debug[1] = a1; debug[2] = a2; return OK;   // gblSetDebugStatus
++        case 21: case 22: {                                // gblSetPixelRatioX / Y
++          const m = modeArg(a0);
++          if (!VALID_MODES.has(m)) return -1;
++          modeParams(m)[fn === 21 ? 'ratioX' : 'ratioY'] = a1;
++          return OK;
++        }
++        case 24: case 27: {                                // gblSetPhysicalCenter / Range
++          const m = modeArg(a0);
++          if (!VALID_MODES.has(m)) return -1;
++          const p = modeParams(m);
++          if (fn === 24) { p.centerX = a1; p.centerY = a2; } else { p.rangeX = a1; p.rangeY = a2; }
++          return OK;
++        }
++        case 25: put(a0, local[0]); put(a1, local[1]); put(a2, local[2]); return OK;   // gblGetLocalStatus
++        case 26: put(a0, debug[0]); put(a1, debug[1]); put(a2, debug[2]); return OK;   // gblGetDebugStatus
++        case 28: return 0;                                 // gblGetDeviceFirstID
++        default: return -1;
++      }
++    }
++
++    return {
++      call,
++      get mode() { return mode; },
++      get clockSource() { return clockSource; },
++      stats: () => guns.map((g, gun) => ({ slot: gun + 1, reported: g.reported, ...g.stats,
++        last: g.stats.last && { ...g.stats.last } })),
++    };
++  }
++
++  // ---- page-wide input and the host import -----------------------------------
++  let globalInput = null;
++  function input() {
++    if (!globalInput) globalInput = createInput(createBlock());
++    return globalInput;
++  }
++
++  // The `gamebios_call` host import for one process. Its device is created on
++  // first use (gbInitDeviceDriver), reads the page-wide input block and is
++  // kept on ctx so a driver can read its counters.
++  function createHostCall(ctx) {
++    return (fn, a0, a1, a2) => {
++      if (!ctx.hod1Gamebios) {
++        ctx.hod1Gamebios = createDevice(input().block, { getMemory: () => ctx.getMemory() });
++        api.lastDevice = ctx.hod1Gamebios;
++      }
++      return ctx.hod1Gamebios.call(fn | 0, a0 | 0, a1 | 0, a2 | 0);
++    };
++  }
++
++  // ---- THOTD.CFG overlay ---------------------------------------------------
++  const CFG_P1_DEVICE = 0x2C, CFG_P2_DEVICE = 0x30, CFG_FREE_PLAY = 0x188, CFG_SIZE = 0x18C;
++  const LIGHTGUN_1 = 5, LIGHTGUN_2 = 6;
++
++  // A patched COPY of a THOTD.CFG image; the input is never modified.
++  function patchConfig(bytes, opts) {
++    opts = opts || {};
++    if (!bytes || bytes.length < CFG_SIZE) return null;
++    const out = new Uint8Array(bytes.length);
++    out.set(bytes);
++    const dv = new DataView(out.buffer);
++    dv.setInt32(CFG_P1_DEVICE, opts.p1 === undefined ? LIGHTGUN_1 : opts.p1, true);
++    dv.setInt32(CFG_P2_DEVICE, opts.p2 === undefined ? LIGHTGUN_2 : opts.p2, true);
++    if (opts.freePlay !== undefined) dv.setInt32(CFG_FREE_PLAY, opts.freePlay ? 1 : 0, true);
++    return out;
++  }
++
++  // Swap the guest's c:\thotd.cfg for a patched copy, in this VFS only. The
++  // entry's own buffer is left alone, so whatever backs it (a fetched file, the
++  // CLI's read of the user's copy) is never written.
++  function applyConfigOverlay(vfs, opts) {
++    opts = opts || {};
++    const guestPath = opts.path || 'c:\\thotd.cfg';
++    const key = vfs && typeof vfs._normPath === 'function' ? vfs._normPath(guestPath) : guestPath.toLowerCase();
++    const entry = vfs && vfs.files && vfs.files.get(key);
++    if (!entry) return { applied: false, reason: `${guestPath} not mounted` };
++    let bytes;
++    try { bytes = entry.data; } catch (e) { return { applied: false, reason: String(e && e.message || e) }; }
++    const patched = patchConfig(bytes, opts);
++    if (!patched) return { applied: false, reason: `${guestPath} is ${bytes ? bytes.length : 0} bytes, expected ${CFG_SIZE}` };
++    const desc = Object.getOwnPropertyDescriptor(entry, 'data');
++    if (desc && (desc.get || desc.set) && !desc.set) {
++      Object.defineProperty(entry, 'data', { value: patched, writable: true, enumerable: true, configurable: true });
++    } else {
++      entry.data = patched;
++    }
++    if ('_size' in entry) entry._size = patched.length;
++    const dv = new DataView(patched.buffer);
++    return { applied: true, path: guestPath,
++      p1: dv.getInt32(CFG_P1_DEVICE, true), p2: dv.getInt32(CFG_P2_DEVICE, true),
++      freePlay: dv.getInt32(CFG_FREE_PLAY, true) };
++  }
++
++  const api = {
++    MAGIC, VERSION, BLOCK_WORDS, RING, LAYOUT: { HEADER_WORDS, GUN_WORDS, G_BUTTONS, G_X, G_Y, G_OFF, G_TP, G_TR, G_SP, G_SR, G_RING, FIX },
++    createBlock, createInput, createDevice, listen, input, createHostCall,
++    patchConfig, applyConfigOverlay,
++    CFG: { P1_DEVICE: CFG_P1_DEVICE, P2_DEVICE: CFG_P2_DEVICE, FREE_PLAY: CFG_FREE_PLAY, SIZE: CFG_SIZE },
++    lastDevice: null,
++  };
++
++  if (typeof module !== 'undefined' && module.exports) module.exports = api;
++  if (root) {
++    root.Hod1Gamebios = api;
++    // The page-facing API: hod1Input.set(slot, { x, y, trigger, start, offscreen }).
++    if (typeof window !== 'undefined' && root === window) {
++      Object.defineProperty(root, 'hod1Input', { configurable: true, enumerable: true, get: input });
++      // A writer without the block (a worker on a non-isolated page) posts
++      // { type: 'hod1-input', slot, state } to the page.
++      listen(window, input().block, input());
++    }
++  }
++})(typeof window !== 'undefined' ? window : (typeof self !== 'undefined' ? self : null));
+diff --git a/lib/host-audio.js b/lib/host-audio.js
+index b5a0ffc5d..48e76b747 100644
+--- a/lib/host-audio.js
++++ b/lib/host-audio.js
+@@ -232,12 +232,39 @@ function createAudioHost(ctx, shared) {
+         const m = ac.createGain();
+         _attachAudioMixerAnalyser(ac, m, ac.destination, '_wineMasterAnalyser');
+         ac._wineMaster = m;
++        // The master carries every voice, MIDI and CD; lib/audio-output.js
++        // offers it to an embedding page as the one capturable output.
++        const out = typeof globalThis !== 'undefined' && globalThis.WineAudioOutput;
++        if (out && typeof out._register === 'function') out._register(ac, m);
+       } catch (_) { return ac.destination; }
+     }
+     _audioMixerState.mixerContexts.add(ac);
+     _applyAudioMixerVolume(ac, 0);
+     return ac._wineMaster;
+   };
++  // MCI cdaudio output: the CD line, a gain set by the CD aux device's
++  // volume (auxSetVolume's packed L/R) straight into the master. Like a
++  // Win9x mixer's CD Audio line it is independent of the Wave line, which
++  // DirectSound's primary volume moves.
++  const _getCdBus = (ac) => {
++    if (!ac) return null;
++    if (!ac._wineCdBus) {
++      try {
++        const node = ac.createGain();
++        node.connect(_getAudioMaster(ac));
++        ac._wineCdBus = node;
++      } catch (_) { return _getAudioMaster(ac); }
++    }
++    const volume = _audioMixerState.cdAuxVolume == null ? 0xFFFFFFFF : _audioMixerState.cdAuxVolume;
++    ac._wineCdBus.gain.value = _mixerGain(volume);
++    return ac._wineCdBus;
++  };
++  const _setCdAuxVolume = (packed) => {
++    _audioMixerState.cdAuxVolume = packed >>> 0;
++    for (const ac of _audioMixerState.mixerContexts) {
++      if (ac && ac._wineCdBus) ac._wineCdBus.gain.value = _mixerGain(packed);
++    }
++  };
+   const _getAudioBus = (ac, bus) => {
+     if (!ac || bus === 0) return _getAudioMaster(ac);
+     const key = bus === 2 ? '_wineMidiBus' : '_wineWaveBus';
+@@ -566,9 +593,9 @@ function createAudioHost(ctx, shared) {
+   };
+   // What this voice's PCM is worth by the time it leaves the master bus:
+   // its own GainNode, the WAVE bus, the master bus and the mixer mutes the
+-  // guest set through mixerSetControlDetails. Pan is the equal-power law a
+-  // StereoPannerNode applies, so a hard-panned effect stays hard-panned in
+-  // the recording rather than arriving centred.
++  // guest set through mixerSetControlDetails. Pan is DirectSound's law, the
++  // one the voice pan stage applies (_dsPanGains), so a hard-panned effect
++  // stays hard-panned in the recording rather than arriving centred.
+   const _tapGain = (v) => {
+     // Voice controls are guest state, not Web Audio state. Headless CLI runs
+     // have no GainNode/StereoPannerNode, but DirectSound still changes these
+@@ -583,8 +610,8 @@ function createAudioHost(ctx, shared) {
+     const amp = voiceGain * wave * master;
+     const pan = (v && Number.isFinite(v.panValue)) ? v.panValue
+       : (v && v.pan && v.pan.pan && Number.isFinite(v.pan.pan.value)) ? v.pan.pan.value : 0;
+-    const theta = (Math.max(-1, Math.min(1, pan)) + 1) * Math.PI / 4;
+-    return { gainL: amp * Math.cos(theta), gainR: amp * Math.sin(theta) };
++    const g = _dsPanGains(pan);
++    return { gainL: amp * g.left, gainR: amp * g.right };
+   };
+   const _tapEmit = (v, guestStartMs, bytes) => {
+     const tap = _audioTap();
+@@ -1147,6 +1174,54 @@ function createAudioHost(ctx, shared) {
+     }
+   };
+ 
++  // DirectSound's pan law: pan is the attenuation, in hundredths of a dB, of
++  // the channel opposite the pan direction; the near channel stays at full
++  // level, so a centred mono effect plays at 0 dB in both speakers, and
++  // +/-10000 (DSBPAN_RIGHT/LEFT) silences the far side. StereoPannerNode's
++  // equal-power law put every centred mono voice at -3 dB instead.
++  const _dsPanGains = (pan) => {
++    const cB = Math.max(-10000, Math.min(10000, Math.round((Number(pan) || 0) * 10000)));
++    const far = c => (c >= 10000 ? 0 : Math.pow(10, -c / 2000));
++    return { left: cB > 0 ? far(cB) : 1, right: cB < 0 ? far(-cB) : 1 };
++  };
++  // Voice pan stage: input (mono up-mixed to stereo) -> per-channel gains ->
++  // merger. It keeps StereoPannerNode's surface (connect, disconnect,
++  // pan.value in [-1, 1]); voices connect into `input`. A context without
++  // splitter/merger nodes keeps the StereoPannerNode.
++  const _createVoicePanner = (ac) => {
++    if (typeof ac.createChannelSplitter !== 'function' || typeof ac.createChannelMerger !== 'function') {
++      return ac.createStereoPanner();
++    }
++    const input = ac.createGain();
++    input.channelCount = 2;
++    input.channelCountMode = 'explicit';
++    input.channelInterpretation = 'speakers';
++    const split = ac.createChannelSplitter(2);
++    const left = ac.createGain();
++    const right = ac.createGain();
++    const merge = ac.createChannelMerger(2);
++    input.connect(split);
++    split.connect(left, 0);
++    split.connect(right, 1);
++    left.connect(merge, 0, 0);
++    right.connect(merge, 0, 1);
++    let value = 0;
++    return {
++      input,
++      pan: {
++        get value() { return value; },
++        set value(p) {
++          value = Math.max(-1, Math.min(1, Number(p) || 0));
++          const g = _dsPanGains(value);
++          left.gain.value = g.left;
++          right.gain.value = g.right;
++        },
++      },
++      connect: (...args) => merge.connect(...args),
++      disconnect: (...args) => merge.disconnect(...args),
++    };
++  };
++
+   const _routeVoiceSpatial = (v) => {
+     if (!v || !v.gain) return;
+     const enabled = !!v.spatial && v.spatial.mode !== 2; // DS3DMODE_DISABLE
+@@ -1154,7 +1229,7 @@ function createAudioHost(ctx, shared) {
+     try { v.gain.disconnect(); } catch (_) {}
+     try {
+       if (panner) v.gain.connect(panner);
+-      else if (v.pan) v.gain.connect(v.pan);
++      else if (v.pan) v.gain.connect(v.pan.input || v.pan);
+       else v.gain.connect(v.master || _getAudioBus(v.audioContext, 1));
+     } catch (_) {}
+ 
+@@ -1489,7 +1564,7 @@ function createAudioHost(ctx, shared) {
+           const _master = _getAudioBus(ac, 1);
+           v.master = _master;
+           v.audioContext = ac;
+-          try { v.pan = ac.createStereoPanner(); v.gain.connect(v.pan); v.pan.connect(_master); }
++          try { v.pan = _createVoicePanner(ac); v.gain.connect(v.pan.input || v.pan); v.pan.connect(_master); }
+           catch (_) { v.gain.connect(_master); }
+           v.nextTime = ac.currentTime;
+         }
+@@ -2830,7 +2905,13 @@ function createAudioHost(ctx, shared) {
+       start: Math.max(start, track.discStartSector),
+       end: Math.min(end, track.discEndSector),
+     })).filter(piece => piece.end > piece.start);
+-    Promise.all(pieces.map(piece => piece.track.load())).then(loaded => {
++    // Track-file discs (lib/cd-track-files.js) decode a whole compressed
++    // track with decodeAudioData; raw CUE/BIN tracks expand their sectors.
++    const decodeCtx = pieces.some(piece => typeof piece.track.decodeAudio === 'function')
++      ? _voices._ensureCtx(44100) : null;
++    Promise.all(pieces.map(piece => typeof piece.track.decodeAudio === 'function'
++      ? (decodeCtx ? piece.track.decodeAudio(decodeCtx) : null)
++      : piece.track.load())).then(loaded => {
+       if (dev.cdGeneration !== generation || dev.state !== 'playing') return;
+       const ac = _voices._ensureCtx(44100);
+       if (!ac) return;
+@@ -2842,17 +2923,44 @@ function createAudioHost(ctx, shared) {
+       for (let i = 0; i < pieces.length; i++) {
+         const piece = pieces[i];
+         const track = piece.track;
+-        const fileSector = track.index1Sector + (piece.start - track.discStartSector);
+         const count = piece.end - piece.start;
+-        const buffer = _decodeCdAudio(ac, loaded[i], fileSector, count);
+-        if (!buffer) continue;
++        let buffer = null;
++        let offsetSec = 0;
++        let durationSec = 0;
++        if (typeof track.decodeAudio === 'function') {
++          buffer = loaded[i];
++          if (!buffer) continue;
++          offsetSec = Math.min(buffer.duration, (piece.start - track.discStartSector) / 75);
++          durationSec = Math.min(count / 75, buffer.duration - offsetSec);
++          if (durationSec <= 0) continue;
++        } else {
++          const fileSector = track.index1Sector + (piece.start - track.discStartSector);
++          buffer = _decodeCdAudio(ac, loaded[i], fileSector, count);
++          if (!buffer) continue;
++          durationSec = buffer.duration;
++        }
+         const source = ac.createBufferSource();
+         source.buffer = buffer;
+-        source.connect(_getAudioBus(ac, 1));
+-        source.start(when);
+-        when += buffer.duration;
++        source.connect(_getCdBus(ac));
++        if (offsetSec || durationSec !== buffer.duration) source.start(when, offsetSec, durationSec);
++        else source.start(when);
++        when += durationSec;
+         dev.cdSources.push(source);
+       }
++      if (decodeCtx && dev.cdSources.length) {
++        // A drive reports its seek position until the audio starts; fetching
++        // and decoding a compressed track takes a moment, so restart the
++        // position clock and end timer here rather than cut the track's end.
++        dev.playStartMs = _mciNowMs();
++        if (dev.cdTimer) clearTimeout(dev.cdTimer);
++        dev.cdTimer = setTimeout(() => {
++          if (dev.cdGeneration === generation) _cdFinish(dev);
++        }, runMs + 100);
++        dev.cdHotUntilMs = _audioWallMs() + runMs + 1000;
++        _publishCdAudioHot();
++        console.log(`[MCI] cdaudio playing tracks ${pieces.map(piece => piece.track.number).join(',')} ` +
++          `from ${(pieces[0].start - pieces[0].track.discStartSector) / 75}s for ${runMs}ms`);
++      }
+       const last = dev.cdSources[dev.cdSources.length - 1];
+       if (last) last.onended = () => {
+         if (dev.cdGeneration === generation && dev.state === 'playing') _cdFinish(dev);
+@@ -2860,7 +2968,7 @@ function createAudioHost(ctx, shared) {
+       _markAudioMixerPeak(1, 1, runMs);
+     }).catch(error => {
+       if (dev.cdGeneration !== generation) return;
+-      console.warn(`[MCI] cdaudio track load failed: ${error.message}`);
++      console.warn(`[MCI] cdaudio track load failed: ${error && error.message}`);
+       _cdFinish(dev);
+     });
+     return 0;
+@@ -3528,11 +3636,18 @@ function createAudioHost(ctx, shared) {
+     if (verb === 'play' && dev.type === 'cdaudio') {
+       const parse = value => {
+         const parts = String(value || '').split(':').map(Number);
+-        if (dev.timeFormat === 10 && parts.length === 4) {
+-          const track = dev.disc.track(parts[0]);
+-          return track ? track.discStartSector + ((parts[1] * 60 + parts[2]) * 75 + parts[3]) : dev.disc.leadOutSector;
++        if (dev.timeFormat === 10) {
++          // TMSF fields are optional from the right: "from 3 to 4" names
++          // whole tracks, as games that loop one track write it.
++          const [number, minute = 0, second = 0, frame = 0] = parts;
++          const track = dev.disc.track(number);
++          return track ? track.discStartSector + ((minute * 60 + second) * 75 + frame) : dev.disc.leadOutSector;
++        }
++        if (parts.length === 3 || dev.timeFormat === 2) {
++          const [minute = 0, second = 0, frame = 0] = parts;
++          return (minute * 60 + second) * 75 + frame;
+         }
+-        if (parts.length === 3) return (parts[0] * 60 + parts[1]) * 75 + parts[2];
++        if (dev.timeFormat === 3) return Math.round(Number(value) || 0);
+         return Math.round((Number(value) || 0) * 75 / 1000);
+       };
+       const fromToken = tokenAfter('from');
+@@ -3559,28 +3674,46 @@ function createAudioHost(ctx, shared) {
+       const item = lower.includes('length') ? 'length' :
+                    lower.includes('position') ? 'position' :
+                    lower.includes('mode') ? 'mode' :
+-                   lower.includes('tracks') ? 'tracks' : '';
++                   lower.includes('tracks') ? 'tracks' :
++                   lower.includes('media') ? 'media' :
++                   lower.includes('ready') ? 'ready' :
++                   lower.includes('current') ? 'current' :
++                   lower.includes('format') ? 'format' :
++                   lower.includes('type') ? 'type' : '';
+       let value = '';
+       _mciRefreshPlaybackState(dev);
+       if (dev.type === 'cdaudio') {
++        // mcicda formats MSF/TMSF strings with two-digit fields.
++        const two = n => String(n).padStart(2, '0');
++        const msfText = sectors => {
++          const packed = _cdPackMsf(sectors);
++          return `${two(packed & 0xFF)}:${two((packed >>> 8) & 0xFF)}:${two((packed >>> 16) & 0xFF)}`;
++        };
+         const trackToken = tokenAfter('track');
+         const track = trackToken ? dev.disc.track(Number(trackToken)) : null;
++        if (trackToken && !track && (item === 'length' || item === 'position' || item === 'type')) {
++          return 0x113; // MCIERR_OUTOFRANGE
++        }
+         if (item === 'length') {
+           const sectors = track ? track.playableSectors : dev.disc.leadOutSector;
+-          if (dev.timeFormat === 10 || dev.timeFormat === 2) {
+-            const packed = _cdPackMsf(sectors);
+-            value = `${packed & 0xFF}:${(packed >>> 8) & 0xFF}:${(packed >>> 16) & 0xFF}`;
+-          } else value = String(_cdSectorToValue(dev, sectors, true));
++          if (dev.timeFormat === 10 || dev.timeFormat === 2) value = msfText(sectors);
++          else value = String(_cdSectorToValue(dev, sectors, true));
+         } else if (item === 'position') {
+           const sector = track ? track.discStartSector : _cdRefresh(dev);
+           const current = _cdTrackAt(dev.disc, sector);
+           const offset = current ? sector - current.discStartSector : sector;
+-          const packed = _cdPackMsf(offset);
+-          value = dev.timeFormat === 10 && current
+-            ? `${current.number}:${packed & 0xFF}:${(packed >>> 8) & 0xFF}:${(packed >>> 16) & 0xFF}`
+-            : String(_cdSectorToValue(dev, sector));
++          if (dev.timeFormat === 10 && current) value = `${two(current.number)}:${msfText(offset)}`;
++          else if (dev.timeFormat === 2) value = msfText(sector);
++          else value = String(_cdSectorToValue(dev, sector));
+         } else if (item === 'tracks') value = String(dev.disc.tracks.length);
+         else if (item === 'mode') value = dev.state === 'playing' ? 'playing' : dev.state === 'paused' ? 'paused' : 'stopped';
++        else if (item === 'media' || item === 'ready') value = 'true';
++        else if (item === 'current') {
++          const current = _cdTrackAt(dev.disc, _cdRefresh(dev));
++          value = String(current ? current.number : dev.disc.firstTrack);
++        } else if (item === 'format') {
++          value = { 0: 'milliseconds', 2: 'msf', 3: 'frames', 10: 'tmsf' }[dev.timeFormat] || 'milliseconds';
++        } else if (item === 'type') value = track && track.isAudio ? 'audio' : 'other';
+       } else if (item === 'length') value = String(_mciLengthMs(dev));
+       else if (item === 'position') value = String(_mciRefreshPlaybackState(dev));
+       else if (item === 'mode') value = dev.state === 'playing' ? 'playing' : dev.state === 'paused' ? 'paused' : 'stopped';
+@@ -3591,6 +3724,28 @@ function createAudioHost(ctx, shared) {
+     return 0;
+   };
+ 
++  // Console trace of string commands sent to a CD: every command once, a
++  // polled status again only when its answer changes (at most once a second).
++  const _mciCdTrace = new Map();
++  const _mciStringTraced = (cmdWa, retWa, retLen) => {
++    const err = _mciStringCommand(cmdWa, retWa, retLen);
++    try {
++      const cmd = cmdWa ? readStr(cmdWa, 512).trim() : '';
++      if (/cdaudio/i.test(cmd)) {
++        const ret = retWa && retLen ? readStr(retWa, Math.min(retLen >>> 0, 128)) : '';
++        const key = cmd.toLowerCase();
++        const answer = `${err}|${ret}`;
++        const now = _audioWallMs();
++        const last = _mciCdTrace.get(key);
++        if (!last || (last.answer !== answer && (!/^status/.test(key) || now - last.at >= 1000))) {
++          _mciCdTrace.set(key, { answer, at: now });
++          console.log(`[MCI] "${cmd}" -> ${err}${ret ? ` "${ret}"` : ''}`);
++        }
++      }
++    } catch (_) {}
++    return err;
++  };
++
+   const _mciOpen = (deviceTypeOrWa, elementWa, flags, isWide) => {
+     const read = isWide ? readStrW : readStr;
+     let type = '';
+@@ -3905,7 +4060,7 @@ function createAudioHost(ctx, shared) {
+     mci_open: (deviceTypeOrWa, elementWa, flags) => _mciOpen(deviceTypeOrWa, elementWa, flags, false),
+     mci_open_w: (deviceTypeOrWa, elementWa, flags) => _mciOpen(deviceTypeOrWa, elementWa, flags, true),
+     mci_command: _mciCommand,
+-    mci_string: _mciStringCommand,
++    mci_string: _mciStringTraced,
+     mci_get_device_id: (nameWa) => {
+       const name = nameWa ? readStr(nameWa, 512).trim() : '';
+       if (!name || !_mci.aliases) return 0;
+@@ -4108,11 +4263,33 @@ function createAudioHost(ctx, shared) {
+       if (dev.master && dev.master.gain) dev.master.gain.value = _midiMasterGain * _midiOutGainValue(dev.volume);
+       return 0;
+     },
++    // The WinMM aux family reports a CD line only while a CD-audio drive is
++    // mounted (lib/cdrom.js or lib/cd-track-files.js).
++    aux_cd_present: () => {
++      const drives = ctx.vfs && ctx.vfs.cdAudioDrives;
++      return drives && drives.size ? 1 : 0;
++    },
++    // DirectSound primary-buffer SetVolume: on Win9x this is the device's
++    // wave output level (the mixer's Wave line), under which every
++    // DirectSound and waveOut voice mixes. CD audio has its own line.
++    dsound_primary_volume_db: (centibels) => {
++      const cB = Math.max(-10000, Math.min(0, centibels | 0));
++      const level = cB <= -10000 ? 0 : Math.round(Math.pow(10, cB / 2000) * 0xFFFF);
++      _setAudioMixerVolume(1, ((level << 16) | level) >>> 0);
++      console.log(`[dsound] primary volume ${cB} cB -> wave level 0x${level.toString(16)}`);
++    },
++    // Bus 3 is the CD aux device (auxGetVolume/auxSetVolume), not a mixer line.
+     audio_mixer_get_volume: (bus) => {
++      if ((bus | 0) === 3) return _audioMixerState.cdAuxVolume == null ? 0xFFFFFFFF : _audioMixerState.cdAuxVolume >>> 0;
+       const channel = Math.max(0, Math.min(2, bus | 0));
+       return _audioMixerState.mixerVolumes[channel] >>> 0;
+     },
+     audio_mixer_set_volume: (bus, volume) => {
++      if ((bus | 0) === 3) {
++        _setCdAuxVolume(volume);
++        console.log(`[aux] cd volume=0x${(volume >>> 0).toString(16).padStart(8, '0')}`);
++        return;
++      }
+       const channel = Math.max(0, Math.min(2, bus | 0));
+       _setAudioMixerVolume(channel, volume);
+       console.log(`[mixer] ${['master', 'wave', 'midi'][channel]} volume=0x${(volume >>> 0).toString(16).padStart(8, '0')}`);
+diff --git a/lib/host-import-sigs.generated.json b/lib/host-import-sigs.generated.json
+index 892088fae..01ae4d936 100644
+--- a/lib/host-import-sigs.generated.json
++++ b/lib/host-import-sigs.generated.json
+@@ -1,6 +1,6 @@
+ {
+   "generated_from": "src/main.watx include closure",
+-  "count": 290,
++  "count": 293,
+   "sigs": {
+     "log": {
+       "params": [
+@@ -1269,6 +1269,18 @@
+         "i32"
+       ]
+     },
++    "aux_cd_present": {
++      "params": [],
++      "results": [
++        "i32"
++      ]
++    },
++    "dsound_primary_volume_db": {
++      "params": [
++        "i32"
++      ],
++      "results": []
++    },
+     "ini_get_string": {
+       "params": [
+         "i32",
+@@ -1387,6 +1399,17 @@
+         "i32"
+       ]
+     },
++    "gamebios_call": {
++      "params": [
++        "i32",
++        "i32",
++        "i32",
++        "i32"
++      ],
++      "results": [
++        "i32"
++      ]
++    },
+     "math_sin": {
+       "params": [
+         "f64"
+diff --git a/lib/host-imports.js b/lib/host-imports.js
+index d2334524d..9b103ba32 100644
+--- a/lib/host-imports.js
++++ b/lib/host-imports.js
+@@ -53,6 +53,8 @@ var _glCommandStream = typeof require !== 'undefined' ? require('./gl-command-st
+ var _resourcesIcon = typeof require !== 'undefined' ? require('./resources-icon')
+   : (typeof globalThis !== 'undefined'
+     ? { createIconResourceExtractor: globalThis.createIconResourceExtractor } : null);
++var _hod1Gamebios = typeof require !== 'undefined' ? require('./hod1-gamebios')
++  : (typeof globalThis !== 'undefined' ? globalThis.Hod1Gamebios : null);
+ 
+ // A TextDecoder is stateless for our use and safe to share; constructing one
+ // per decoded string is pure per-call garbage on a path that runs once per
+@@ -2712,6 +2714,7 @@ function createHostImports(ctx) {
+       for (let i = 0; i < n; i++) name += String.fromCharCode(mem[pstr + 1 + i]);
+       return Number(ctx.win16StageModule(name, id)) || 0;
+     },
++    gamebios_call: _hod1Gamebios ? _hod1Gamebios.createHostCall(ctx) : () => -1,
+ 
+     // --- Real GDI presentation boundaries ---
+     gdi_set_region_bands: (hrgn, rectsWA, count) => {
+diff --git a/src/01-header.wat b/src/01-header.wat
+index a568afa65..3730a0bbe 100644
+--- a/src/01-header.wat
++++ b/src/01-header.wat
+@@ -381,6 +381,10 @@
+   (import "host" "audio_mixer_get_mute" (func $host_audio_mixer_get_mute (param i32) (result i32)))
+   (import "host" "audio_mixer_set_mute" (func $host_audio_mixer_set_mute (param i32 i32)))
+   (import "host" "audio_mixer_get_peak" (func $host_audio_mixer_get_peak (param i32) (result i32)))
++  ;; aux_cd_present() → 1 while a CD-audio drive is mounted (the CD aux line)
++  (import "host" "aux_cd_present" (func $host_aux_cd_present (result i32)))
++  ;; dsound_primary_volume_db(centibels): primary-buffer SetVolume, the device wave level
++  (import "host" "dsound_primary_volume_db" (func $host_dsound_primary_volume_db (param i32)))
+   ;; audio_mixer_* controls and meters the shared master(0), wave(1), and MIDI(2) buses.
+ 
+   ;; INI file host imports — backed by localStorage
+@@ -404,6 +408,10 @@
+   (import "host" "set_key_down_state" (func $host_set_key_down_state (param i32) (param i32)))
+   (import "host" "win16_stage_module" (func $host_win16_stage_module (param i32) (param i32) (result i32)))
+   (import "host" "di_set_event_notification" (func $host_di_set_event_notification (param i32 i32) (result i32)))
++  ;; Sega GAMEBIOS light-gun driver (The House of the Dead, 1998 PC):
++  ;; gamebios_call(fn, a0, a1, a2) -> EAX, where fn is the 1-based export
++  ;; ordinal and pointer arguments arrive translated to WASM addresses (0 = NULL).
++  (import "host" "gamebios_call" (func $host_gamebios_call (param i32 i32 i32 i32) (result i32)))
+ 
+   ;; Math host imports (for FPU transcendentals)
+   (import "host" "math_sin" (func $host_math_sin (param f64) (result f64)))
+diff --git a/src/01b-api-hashes.generated.wat b/src/01b-api-hashes.generated.wat
+index fb02b09a1..d3263dcb6 100644
+--- a/src/01b-api-hashes.generated.wat
++++ b/src/01b-api-hashes.generated.wat
+@@ -1,4 +1,4 @@
+-  ;; Static API hash table: 4594 entries in $API_HASH_TABLE
++  ;; Static API hash table: 4624 entries in $API_HASH_TABLE
+   ;; Generated by tools/gen_api_table.js — do not edit by hand
+   (data (region.addr $API_HASH_TABLE 0)
+     "\76\bb\a9\84\00\00\00\00"  ;; 0: ??1type_info@@UAE@XZ
+@@ -4595,5 +4595,35 @@
+     "\ca\11\f8\fa\ef\11\00\00"  ;; 4591: waveOutGetErrorTextW
+     "\0b\9e\7b\a3\f0\11\00\00"  ;; 4592: ImmGetProperty
+     "\d4\85\93\0a\f1\11\00\00"  ;; 4593: midiStreamStop
++    "\be\43\66\07\f2\11\00\00"  ;; 4594: gbInitDeviceDriver
++    "\ca\8f\f4\6c\f3\11\00\00"  ;; 4595: gbGetDriverVersion
++    "\8d\dc\41\03\f4\11\00\00"  ;; 4596: gbSetPortAddress
++    "\6e\b0\54\11\f5\11\00\00"  ;; 4597: gblGetDriverVersion
++    "\5a\62\47\64\f6\11\00\00"  ;; 4598: gblGetButtonStatus
++    "\b9\cc\2e\26\f7\11\00\00"  ;; 4599: gblGetCursorPosition
++    "\33\86\ac\fc\f8\11\00\00"  ;; 4600: gblGetCursorPositionX
++    "\a0\84\ac\fb\f9\11\00\00"  ;; 4601: gblGetCursorPositionY
++    "\94\01\76\49\fa\11\00\00"  ;; 4602: gblGetScreenWidth
++    "\43\da\c9\ed\fb\11\00\00"  ;; 4603: gblGetScreenHeight
++    "\c2\20\f3\6e\fc\11\00\00"  ;; 4604: gblTriggerFlashlight
++    "\d3\3d\d4\fd\fd\11\00\00"  ;; 4605: gblTriggerFeedbackSignal
++    "\78\eb\23\2f\fe\11\00\00"  ;; 4606: gblGetDeviceStatus
++    "\d7\5b\1d\65\ff\11\00\00"  ;; 4607: gblSetScreenMode
++    "\82\67\65\61\00\12\00\00"  ;; 4608: gblSetSamplingMode
++    "\f5\02\97\27\01\12\00\00"  ;; 4609: gblSetFlashlightMode
++    "\61\51\7f\08\02\12\00\00"  ;; 4610: gblSetFeedbackTiming
++    "\cb\c8\2e\80\03\12\00\00"  ;; 4611: gblSetClockSource
++    "\fd\13\a6\ea\04\12\00\00"  ;; 4612: gblSetLocalStatus
++    "\61\21\83\81\05\12\00\00"  ;; 4613: gblSetDebugStatus
++    "\d9\d4\96\4c\06\12\00\00"  ;; 4614: gblSetPixelRatioX
++    "\46\d3\96\4b\07\12\00\00"  ;; 4615: gblSetPixelRatioY
++    "\cd\b9\24\c9\08\12\00\00"  ;; 4616: gblSetClockMode
++    "\34\73\80\46\09\12\00\00"  ;; 4617: gblSetPhysicalCenter
++    "\31\2c\67\50\0a\12\00\00"  ;; 4618: gblGetLocalStatus
++    "\9d\fc\91\eb\0b\12\00\00"  ;; 4619: gblGetDebugStatus
++    "\02\3a\41\b6\0c\12\00\00"  ;; 4620: gblSetPhysicalRange
++    "\79\f9\3c\5a\0d\12\00\00"  ;; 4621: gblGetDeviceFirstID
++    "\b0\cf\3e\87\0e\12\00\00"  ;; 4622: gbSetInterfacePortAddress
++    "\04\51\9e\b3\0f\12\00\00"  ;; 4623: gblSetSupportScreenMode
+   )
+-  (global $API_HASH_COUNT i32 (i32.const 4594))
++  (global $API_HASH_COUNT i32 (i32.const 4624))
+diff --git a/src/09a3-handlers-audio.wat b/src/09a3-handlers-audio.wat
+index 1d3ca0005..6eae13f42 100644
+--- a/src/09a3-handlers-audio.wat
++++ b/src/09a3-handlers-audio.wat
+@@ -3345,9 +3345,20 @@
+     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))  ;; stdcall, 0 args
+   )
+ 
+-  ;; auxGetNumDevs() — 0 args. Report zero aux devices (no line-in/CD volume).
++  ;; The aux family describes one device, the CD line (AUXCAPS_CDAUDIO), and
++  ;; only while the host has a CD-audio drive mounted; otherwise there are
++  ;; none. Its volume scales MCI cdaudio output (host bus 3). Device 0 and
++  ;; AUX_MAPPER (-1) both name it: The House of the Dead sets its BGM level
++  ;; with auxSetVolume(AUX_MAPPER, ...).
++  (func $aux_cd_device (param $id i32) (result i32)
++    (i32.and
++      (i32.ne (call $host_aux_cd_present) (i32.const 0))
++      (i32.or (i32.eqz (local.get $id)) (i32.eq (local.get $id) (i32.const -1)))))
++
++  ;; auxGetNumDevs() — 0 args.
+   (func $handle_auxGetNumDevs (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+-    (i32.store offset=0 (global.get $reg_base) (i32.const 0))
++    (i32.store offset=0 (global.get $reg_base)
++      (i32.ne (call $host_aux_cd_present) (i32.const 0)))
+     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4)))  ;; stdcall, 0 args
+   )
+ 
+@@ -3357,29 +3368,75 @@
+     (i32.const 2)  ;; MMSYSERR_BADDEVICEID
+   )
+ 
+-  ;; auxGetDevCapsA(uDeviceID, lpCaps, cbCaps) — 3 args. MMSYSERR_BADDEVICEID (2).
++  ;; AUXCAPSA (48 bytes), truncated to the caller's cbCaps like WinMM does.
++  (func $aux_cd_fill_caps (param $wa i32) (param $cb i32)
++    (if (i32.gt_u (local.get $cb) (i32.const 48)) (then (local.set $cb (i32.const 48))))
++    (memory.fill (local.get $wa) (i32.const 0) (local.get $cb))
++    (if (i32.ge_u (local.get $cb) (i32.const 2))
++      (then (i32.store16 (local.get $wa) (i32.const 1))))              ;; wMid MM_MICROSOFT
++    (if (i32.ge_u (local.get $cb) (i32.const 8))
++      (then (i32.store offset=4 (local.get $wa) (i32.const 0x0400)))) ;; vDriverVersion 4.0
++    (if (i32.ge_u (local.get $cb) (i32.const 17))
++      (then                                                         ;; szPname "CD Audio"
++        (i32.store offset=8 (local.get $wa) (i32.const 0x41204443))
++        (i32.store offset=12 (local.get $wa) (i32.const 0x6F696475))))
++    (if (i32.ge_u (local.get $cb) (i32.const 42))
++      (then (i32.store16 offset=40 (local.get $wa) (i32.const 1)))) ;; wTechnology AUXCAPS_CDAUDIO
++    (if (i32.ge_u (local.get $cb) (i32.const 48))
++      (then (i32.store offset=44 (local.get $wa) (i32.const 3)))))  ;; dwSupport VOLUME|LRVOLUME
++
++  ;; auxGetDevCapsA(uDeviceID, lpCaps, cbCaps) — 3 args.
+   (func $handle_auxGetDevCapsA (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+-    (i32.store offset=0 (global.get $reg_base) (call $aux_bad_device))
++    (local $ret i32)
++    (local.set $ret (call $aux_bad_device))
++    (if (call $aux_cd_device (local.get $arg0))
++      (then
++        (if (i32.eqz (local.get $arg1))
++          (then (local.set $ret (i32.const 11)))  ;; MMSYSERR_INVALPARAM
++          (else
++            (call $aux_cd_fill_caps (call $g2w (local.get $arg1)) (local.get $arg2))
++            (local.set $ret (i32.const 0))))))
++    (i32.store offset=0 (global.get $reg_base) (local.get $ret))
+     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 16)))  ;; stdcall, 3 args
+   )
+ 
+-  ;; auxGetVolume(uDeviceID, lpdwVolume) — 2 args. With no advertised aux
+-  ;; devices every identifier, including AUX_MAPPER, is out of range.
++  ;; auxGetVolume(uDeviceID, lpdwVolume) — 2 args. Packed right<<16 | left.
+   (func $handle_auxGetVolume (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+-    (i32.store offset=0 (global.get $reg_base) (call $aux_bad_device))
++    (local $ret i32)
++    (local.set $ret (call $aux_bad_device))
++    (if (call $aux_cd_device (local.get $arg0))
++      (then
++        (if (i32.eqz (local.get $arg1))
++          (then (local.set $ret (i32.const 11)))  ;; MMSYSERR_INVALPARAM
++          (else
++            (i32.store (call $g2w (local.get $arg1))
++              (call $host_audio_mixer_get_volume (i32.const 3)))
++            (local.set $ret (i32.const 0))))))
++    (i32.store offset=0 (global.get $reg_base) (local.get $ret))
+     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))  ;; stdcall, 2 args
+   )
+ 
+   ;; auxSetVolume(uDeviceID, dwVolume) — 2 args.
+   (func $handle_auxSetVolume (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+-    (i32.store offset=0 (global.get $reg_base) (call $aux_bad_device))
++    (local $ret i32)
++    (local.set $ret (call $aux_bad_device))
++    (if (call $aux_cd_device (local.get $arg0))
++      (then
++        (call $host_audio_mixer_set_volume (i32.const 3) (local.get $arg1))
++        (local.set $ret (i32.const 0))))
++    (i32.store offset=0 (global.get $reg_base) (local.get $ret))
+     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 12)))  ;; stdcall, 2 args
+   )
+ 
+   ;; auxOutMessage(uDeviceID, uMsg, dw1, dw2) — 4 args. The API checks the
+-  ;; device identifier before dispatching a driver-private message.
++  ;; device identifier before dispatching a driver-private message; the CD
++  ;; line has no private messages.
+   (func $handle_auxOutMessage (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+-    (i32.store offset=0 (global.get $reg_base) (call $aux_bad_device))
++    (local $ret i32)
++    (local.set $ret (call $aux_bad_device))
++    (if (call $aux_cd_device (local.get $arg0))
++      (then (local.set $ret (i32.const 8))))  ;; MMSYSERR_NOTSUPPORTED
++    (i32.store offset=0 (global.get $reg_base) (local.get $ret))
+     (i32.store offset=16 (global.get $reg_base) (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 20)))  ;; stdcall, 4 args
+   )
+ 
+diff --git a/src/09a7j-gamebios.wat b/src/09a7j-gamebios.wat
+new file mode 100644
+index 000000000..264870b95
+--- /dev/null
++++ b/src/09a7j-gamebios.wat
+@@ -0,0 +1,121 @@
++;; ============================================================================
++;; GAMEBIOS.DLL — Sega light-gun driver (The House of the Dead, 1998 PC)
++;; ============================================================================
++;; All 30 exports of GAMEBIOS.DLL are __cdecl. They forward to the single host
++;; import `gamebios_call(fn, a0, a1, a2)`, where `fn` is the 1-based export
++;; ordinal and any output-pointer arguments are translated to linear-memory
++;; addresses (0 = NULL) before crossing the boundary.
++
++  (func $gamebios_ptr (param $ga i32) (result i32)
++    (if (result i32) (local.get $ga)
++      (then (call $g2w (local.get $ga)))
++      (else (i32.const 0))))
++
++  (func $sub_gamebios (param $fn i32) (param $a0 i32) (param $a1 i32) (param $a2 i32)
++    (i32.store offset=0 (global.get $reg_base)
++      (call $host_gamebios_call
++        (local.get $fn) (local.get $a0) (local.get $a1) (local.get $a2)))
++    (i32.store offset=16 (global.get $reg_base)
++      (i32.add (i32.load offset=16 (global.get $reg_base)) (i32.const 4))))
++
++  (func $handle_gbInitDeviceDriver (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gbGetDriverVersion (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gbSetPortAddress (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 3) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetDriverVersion (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetButtonStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 5) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetCursorPosition (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 6)
++      (local.get $arg0)
++      (call $gamebios_ptr (local.get $arg1))
++      (call $gamebios_ptr (local.get $arg2))))
++
++  (func $handle_gblGetCursorPositionX (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 7) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetCursorPositionY (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 8) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetScreenWidth (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 9) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetScreenHeight (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 10) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblTriggerFlashlight (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 11) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblTriggerFeedbackSignal (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 12) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblGetDeviceStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 13)
++      (local.get $arg0)
++      (call $gamebios_ptr (local.get $arg1))
++      (i32.const 0)))
++
++  (func $handle_gblSetScreenMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 14) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblSetSamplingMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 15) (local.get $arg0) (local.get $arg1) (i32.const 0)))
++
++  (func $handle_gblSetFlashlightMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 16) (local.get $arg0) (local.get $arg1) (i32.const 0)))
++
++  (func $handle_gblSetFeedbackTiming (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 17) (local.get $arg0) (local.get $arg1) (local.get $arg2)))
++
++  (func $handle_gblSetClockSource (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 18) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblSetLocalStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 19) (local.get $arg0) (local.get $arg1) (local.get $arg2)))
++
++  (func $handle_gblSetDebugStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 20) (local.get $arg0) (local.get $arg1) (local.get $arg2)))
++
++  (func $handle_gblSetPixelRatioX (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 21) (local.get $arg0) (local.get $arg1) (i32.const 0)))
++
++  (func $handle_gblSetPixelRatioY (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 22) (local.get $arg0) (local.get $arg1) (i32.const 0)))
++
++  (func $handle_gblSetClockMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 23) (local.get $arg0) (local.get $arg1) (i32.const 0)))
++
++  (func $handle_gblSetPhysicalCenter (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 24) (local.get $arg0) (local.get $arg1) (local.get $arg2)))
++
++  (func $handle_gblGetLocalStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 25)
++      (call $gamebios_ptr (local.get $arg0))
++      (call $gamebios_ptr (local.get $arg1))
++      (call $gamebios_ptr (local.get $arg2))))
++
++  (func $handle_gblGetDebugStatus (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 26)
++      (call $gamebios_ptr (local.get $arg0))
++      (call $gamebios_ptr (local.get $arg1))
++      (call $gamebios_ptr (local.get $arg2))))
++
++  (func $handle_gblSetPhysicalRange (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 27) (local.get $arg0) (local.get $arg1) (local.get $arg2)))
++
++  (func $handle_gblGetDeviceFirstID (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 28) (i32.const 0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gbSetInterfacePortAddress (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 29) (local.get $arg0) (i32.const 0) (i32.const 0)))
++
++  (func $handle_gblSetSupportScreenMode (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    (call $sub_gamebios (i32.const 30) (local.get $arg0) (i32.const 0) (i32.const 0)))
+diff --git a/src/09a8-handlers-directx.wat b/src/09a8-handlers-directx.wat
+index 6baa2ab21..1965e2e9f 100644
+--- a/src/09a8-handlers-directx.wat
++++ b/src/09a8-handlers-directx.wat
+@@ -8388,7 +8388,10 @@
+     ;; gives duplicates their copied controls before their first Play.
+     (if (local.get $handle) (then
+       (local.set $state (call $dx_surf_state_ptr (local.get $entry)))
+-      (call $host_voice_set_volume_db (local.get $handle) (i32.load offset=16 (local.get $state)))
++      ;; A primary buffer's volume is the device level (see $dsbuf_set_control).
++      (call $host_voice_set_volume_db (local.get $handle)
++        (select (i32.const 0) (i32.load offset=16 (local.get $state))
++          (i32.and (i32.load offset=4 (local.get $state)) (i32.const 1))))
+       (call $host_voice_set_pan (local.get $handle) (i32.load offset=20 (local.get $state)))
+       (if (i32.load offset=24 (local.get $state)) (then
+         (call $host_voice_set_freq (local.get $handle) (i32.load offset=24 (local.get $state)))))))
+@@ -8831,6 +8834,15 @@
+       (then (return (i32.const 0x8878001E))))
+     (i32.store (i32.add (local.get $state)
+       (select (i32.const 20) (i32.const 16) (local.get $pan))) (local.get $value))
++    ;; The primary buffer's volume is the device's wave output level, which
++    ;; every secondary buffer (and waveOut) mixes into -- The House of the
++    ;; Dead sets its sound-effect level this way -- not the gain of the
++    ;; primary's own voice, which stays at unity.
++    (if (i32.and (i32.eqz (local.get $pan))
++                 (i32.ne (i32.and (i32.load offset=4 (local.get $state)) (i32.const 1)) (i32.const 0)))
++      (then
++        (call $host_dsound_primary_volume_db (local.get $value))
++        (return (i32.const 0))))
+     (local.set $handle (load.field DxObject misc0 (local.get $entry)))
+     (if (local.get $handle) (then
+       (if (local.get $pan)
+diff --git a/src/09b2-dispatch-table.generated.wat b/src/09b2-dispatch-table.generated.wat
+index e071a96aa..b035c43cf 100644
+--- a/src/09b2-dispatch-table.generated.wat
++++ b/src/09b2-dispatch-table.generated.wat
+@@ -3892,10 +3892,14 @@
+       (then
+         (call $dispatch_api_table_page_16 (i32.sub (local.get $api_id) (i32.const 4096)) (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+         (return)))
+-    (if (i32.lt_u (local.get $api_id) (i32.const 4594))
++    (if (i32.lt_u (local.get $api_id) (i32.const 4608))
+       (then
+         (call $dispatch_api_table_page_17 (i32.sub (local.get $api_id) (i32.const 4352)) (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+         (return)))
++    (if (i32.lt_u (local.get $api_id) (i32.const 4624))
++      (then
++        (call $dispatch_api_table_page_18 (i32.sub (local.get $api_id) (i32.const 4608)) (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++        (return)))
+     (call $handle_fallback (local.get $name_ptr) (local.get $api_id))
+   )
+ 
+@@ -21444,8 +21448,22 @@
+   )
+ 
+   (func $dispatch_api_table_page_17 (param $api_id i32) (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
+-    ;; api ids 4352..4593
++    ;; api ids 4352..4607
+     (block $fallback
++    (block $api_255
++    (block $api_254
++    (block $api_253
++    (block $api_252
++    (block $api_251
++    (block $api_250
++    (block $api_249
++    (block $api_248
++    (block $api_247
++    (block $api_246
++    (block $api_245
++    (block $api_244
++    (block $api_243
++    (block $api_242
+     (block $api_241
+     (block $api_240
+     (block $api_239
+@@ -21688,7 +21706,7 @@
+     (block $api_2
+     (block $api_1
+     (block $api_0
+-      (br_table $api_0 $api_1 $api_2 $api_3 $api_4 $api_5 $api_6 $api_7 $api_8 $api_9 $api_10 $api_11 $api_12 $api_13 $api_14 $api_15 $api_16 $api_17 $api_18 $api_19 $api_20 $api_21 $api_22 $api_23 $api_24 $api_25 $api_26 $api_27 $api_28 $api_29 $api_30 $api_31 $api_32 $api_33 $api_34 $api_35 $api_36 $api_37 $api_38 $api_39 $api_40 $api_41 $api_42 $api_43 $api_44 $api_45 $api_46 $api_47 $api_48 $api_49 $api_50 $api_51 $api_52 $api_53 $api_54 $api_55 $api_56 $api_57 $api_58 $api_59 $api_60 $api_61 $api_62 $api_63 $api_64 $api_65 $api_66 $api_67 $api_68 $api_69 $api_70 $api_71 $api_72 $api_73 $api_74 $api_75 $api_76 $api_77 $api_78 $api_79 $api_80 $api_81 $api_82 $api_83 $api_84 $api_85 $api_86 $api_87 $api_88 $api_89 $api_90 $api_91 $api_92 $api_93 $api_94 $api_95 $api_96 $api_97 $api_98 $api_99 $api_100 $api_101 $api_102 $api_103 $api_104 $api_105 $api_106 $api_107 $api_108 $api_109 $api_110 $api_111 $api_112 $api_113 $api_114 $api_115 $api_116 $api_117 $api_118 $api_119 $api_120 $api_121 $api_122 $api_123 $api_124 $api_125 $api_126 $api_127 $api_128 $api_129 $api_130 $api_131 $api_132 $api_133 $api_134 $api_135 $api_136 $api_137 $api_138 $api_139 $api_140 $api_141 $api_142 $api_143 $api_144 $api_145 $api_146 $api_147 $api_148 $api_149 $api_150 $api_151 $api_152 $api_153 $api_154 $api_155 $api_156 $api_157 $api_158 $api_159 $api_160 $api_161 $api_162 $api_163 $api_164 $api_165 $api_166 $api_167 $api_168 $api_169 $api_170 $api_171 $api_172 $api_173 $api_174 $api_175 $api_176 $api_177 $api_178 $api_179 $api_180 $api_181 $api_182 $api_183 $api_184 $api_185 $api_186 $api_187 $api_188 $api_189 $api_190 $api_191 $api_192 $api_193 $api_194 $api_195 $api_196 $api_197 $api_198 $api_199 $api_200 $api_201 $api_202 $api_203 $api_204 $api_205 $api_206 $api_207 $api_208 $api_209 $api_210 $api_211 $api_212 $api_213 $api_214 $api_215 $api_216 $api_217 $api_218 $api_219 $api_220 $api_221 $api_222 $api_223 $api_224 $api_225 $api_226 $api_227 $api_228 $api_229 $api_230 $api_231 $api_232 $api_233 $api_234 $api_235 $api_236 $api_237 $api_238 $api_239 $api_240 $api_241 $fallback (local.get $api_id))
++      (br_table $api_0 $api_1 $api_2 $api_3 $api_4 $api_5 $api_6 $api_7 $api_8 $api_9 $api_10 $api_11 $api_12 $api_13 $api_14 $api_15 $api_16 $api_17 $api_18 $api_19 $api_20 $api_21 $api_22 $api_23 $api_24 $api_25 $api_26 $api_27 $api_28 $api_29 $api_30 $api_31 $api_32 $api_33 $api_34 $api_35 $api_36 $api_37 $api_38 $api_39 $api_40 $api_41 $api_42 $api_43 $api_44 $api_45 $api_46 $api_47 $api_48 $api_49 $api_50 $api_51 $api_52 $api_53 $api_54 $api_55 $api_56 $api_57 $api_58 $api_59 $api_60 $api_61 $api_62 $api_63 $api_64 $api_65 $api_66 $api_67 $api_68 $api_69 $api_70 $api_71 $api_72 $api_73 $api_74 $api_75 $api_76 $api_77 $api_78 $api_79 $api_80 $api_81 $api_82 $api_83 $api_84 $api_85 $api_86 $api_87 $api_88 $api_89 $api_90 $api_91 $api_92 $api_93 $api_94 $api_95 $api_96 $api_97 $api_98 $api_99 $api_100 $api_101 $api_102 $api_103 $api_104 $api_105 $api_106 $api_107 $api_108 $api_109 $api_110 $api_111 $api_112 $api_113 $api_114 $api_115 $api_116 $api_117 $api_118 $api_119 $api_120 $api_121 $api_122 $api_123 $api_124 $api_125 $api_126 $api_127 $api_128 $api_129 $api_130 $api_131 $api_132 $api_133 $api_134 $api_135 $api_136 $api_137 $api_138 $api_139 $api_140 $api_141 $api_142 $api_143 $api_144 $api_145 $api_146 $api_147 $api_148 $api_149 $api_150 $api_151 $api_152 $api_153 $api_154 $api_155 $api_156 $api_157 $api_158 $api_159 $api_160 $api_161 $api_162 $api_163 $api_164 $api_165 $api_166 $api_167 $api_168 $api_169 $api_170 $api_171 $api_172 $api_173 $api_174 $api_175 $api_176 $api_177 $api_178 $api_179 $api_180 $api_181 $api_182 $api_183 $api_184 $api_185 $api_186 $api_187 $api_188 $api_189 $api_190 $api_191 $api_192 $api_193 $api_194 $api_195 $api_196 $api_197 $api_198 $api_199 $api_200 $api_201 $api_202 $api_203 $api_204 $api_205 $api_206 $api_207 $api_208 $api_209 $api_210 $api_211 $api_212 $api_213 $api_214 $api_215 $api_216 $api_217 $api_218 $api_219 $api_220 $api_221 $api_222 $api_223 $api_224 $api_225 $api_226 $api_227 $api_228 $api_229 $api_230 $api_231 $api_232 $api_233 $api_234 $api_235 $api_236 $api_237 $api_238 $api_239 $api_240 $api_241 $api_242 $api_243 $api_244 $api_245 $api_246 $api_247 $api_248 $api_249 $api_250 $api_251 $api_252 $api_253 $api_254 $api_255 $fallback (local.get $api_id))
+     ) ;; 4352: glNormal3s
+       (call $handle_gl_unimplemented (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+       (return)
+@@ -22415,10 +22433,124 @@
+     ) ;; 4593: midiStreamStop
+       (call $handle_midiStreamStop (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
+       (return)
++    ) ;; 4594: gbInitDeviceDriver
++      (call $handle_gbInitDeviceDriver (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4595: gbGetDriverVersion
++      (call $handle_gbGetDriverVersion (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4596: gbSetPortAddress
++      (call $handle_gbSetPortAddress (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4597: gblGetDriverVersion
++      (call $handle_gblGetDriverVersion (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4598: gblGetButtonStatus
++      (call $handle_gblGetButtonStatus (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4599: gblGetCursorPosition
++      (call $handle_gblGetCursorPosition (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4600: gblGetCursorPositionX
++      (call $handle_gblGetCursorPositionX (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4601: gblGetCursorPositionY
++      (call $handle_gblGetCursorPositionY (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4602: gblGetScreenWidth
++      (call $handle_gblGetScreenWidth (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4603: gblGetScreenHeight
++      (call $handle_gblGetScreenHeight (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4604: gblTriggerFlashlight
++      (call $handle_gblTriggerFlashlight (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4605: gblTriggerFeedbackSignal
++      (call $handle_gblTriggerFeedbackSignal (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4606: gblGetDeviceStatus
++      (call $handle_gblGetDeviceStatus (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4607: gblSetScreenMode
++      (call $handle_gblSetScreenMode (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
+     ) ;; fallback
+     (call $handle_fallback (local.get $name_ptr) (i32.add (local.get $api_id) (i32.const 4352)))
+   )
+ 
++  (func $dispatch_api_table_page_18 (param $api_id i32) (param $arg0 i32) (param $arg1 i32) (param $arg2 i32) (param $arg3 i32) (param $arg4 i32) (param $name_ptr i32)
++    ;; api ids 4608..4623
++    (block $fallback
++    (block $api_15
++    (block $api_14
++    (block $api_13
++    (block $api_12
++    (block $api_11
++    (block $api_10
++    (block $api_9
++    (block $api_8
++    (block $api_7
++    (block $api_6
++    (block $api_5
++    (block $api_4
++    (block $api_3
++    (block $api_2
++    (block $api_1
++    (block $api_0
++      (br_table $api_0 $api_1 $api_2 $api_3 $api_4 $api_5 $api_6 $api_7 $api_8 $api_9 $api_10 $api_11 $api_12 $api_13 $api_14 $api_15 $fallback (local.get $api_id))
++    ) ;; 4608: gblSetSamplingMode
++      (call $handle_gblSetSamplingMode (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4609: gblSetFlashlightMode
++      (call $handle_gblSetFlashlightMode (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4610: gblSetFeedbackTiming
++      (call $handle_gblSetFeedbackTiming (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4611: gblSetClockSource
++      (call $handle_gblSetClockSource (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4612: gblSetLocalStatus
++      (call $handle_gblSetLocalStatus (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4613: gblSetDebugStatus
++      (call $handle_gblSetDebugStatus (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4614: gblSetPixelRatioX
++      (call $handle_gblSetPixelRatioX (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4615: gblSetPixelRatioY
++      (call $handle_gblSetPixelRatioY (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4616: gblSetClockMode
++      (call $handle_gblSetClockMode (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4617: gblSetPhysicalCenter
++      (call $handle_gblSetPhysicalCenter (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4618: gblGetLocalStatus
++      (call $handle_gblGetLocalStatus (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4619: gblGetDebugStatus
++      (call $handle_gblGetDebugStatus (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4620: gblSetPhysicalRange
++      (call $handle_gblSetPhysicalRange (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4621: gblGetDeviceFirstID
++      (call $handle_gblGetDeviceFirstID (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4622: gbSetInterfacePortAddress
++      (call $handle_gbSetInterfacePortAddress (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; 4623: gblSetSupportScreenMode
++      (call $handle_gblSetSupportScreenMode (local.get $arg0) (local.get $arg1) (local.get $arg2) (local.get $arg3) (local.get $arg4) (local.get $name_ptr))
++      (return)
++    ) ;; fallback
++    (call $handle_fallback (local.get $name_ptr) (i32.add (local.get $api_id) (i32.const 4608)))
++  )
++
+   ;; ============================================================
+   ;; COM VTABLE INIT — GENERATED, do not edit
+   ;; Generated by tools/gen_dispatch.js from api_table.json
+diff --git a/src/api_table.json b/src/api_table.json
+index 285f81e4b..bba01b189 100644
+--- a/src/api_table.json
++++ b/src/api_table.json
+@@ -39051,5 +39051,215 @@
+     "nargs": 1,
+     "convention": "stdcall",
+     "hash": 177440212
++  },
++  {
++    "id": 4594,
++    "name": "gbInitDeviceDriver",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 124142526
++  },
++  {
++    "id": 4595,
++    "name": "gbGetDriverVersion",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 1827966922
++  },
++  {
++    "id": 4596,
++    "name": "gbSetPortAddress",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 54647949
++  },
++  {
++    "id": 4597,
++    "name": "gblGetDriverVersion",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 290762862
++  },
++  {
++    "id": 4598,
++    "name": "gblGetButtonStatus",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 1682399834
++  },
++  {
++    "id": 4599,
++    "name": "gblGetCursorPosition",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 640601273
++  },
++  {
++    "id": 4600,
++    "name": "gblGetCursorPositionX",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 4239164979
++  },
++  {
++    "id": 4601,
++    "name": "gblGetCursorPositionY",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 4222387360
++  },
++  {
++    "id": 4602,
++    "name": "gblGetScreenWidth",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 1232470420
++  },
++  {
++    "id": 4603,
++    "name": "gblGetScreenHeight",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 3989428803
++  },
++  {
++    "id": 4604,
++    "name": "gblTriggerFlashlight",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 1861427394
++  },
++  {
++    "id": 4605,
++    "name": "gblTriggerFeedbackSignal",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 4258545107
++  },
++  {
++    "id": 4606,
++    "name": "gblGetDeviceStatus",
++    "nargs": 2,
++    "convention": "cdecl",
++    "hash": 790883192
++  },
++  {
++    "id": 4607,
++    "name": "gblSetScreenMode",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 1696422871
++  },
++  {
++    "id": 4608,
++    "name": "gblSetSamplingMode",
++    "nargs": 2,
++    "convention": "cdecl",
++    "hash": 1634035586
++  },
++  {
++    "id": 4609,
++    "name": "gblSetFlashlightMode",
++    "nargs": 2,
++    "convention": "cdecl",
++    "hash": 664208117
++  },
++  {
++    "id": 4610,
++    "name": "gblSetFeedbackTiming",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 142561633
++  },
++  {
++    "id": 4611,
++    "name": "gblSetClockSource",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 2150549707
++  },
++  {
++    "id": 4612,
++    "name": "gblSetLocalStatus",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 3936752637
++  },
++  {
++    "id": 4613,
++    "name": "gblSetDebugStatus",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 2172854625
++  },
++  {
++    "id": 4614,
++    "name": "gblSetPixelRatioX",
++    "nargs": 2,
++    "convention": "cdecl",
++    "hash": 1284953305
++  },
++  {
++    "id": 4615,
++    "name": "gblSetPixelRatioY",
++    "nargs": 2,
++    "convention": "cdecl",
++    "hash": 1268175686
++  },
++  {
++    "id": 4616,
++    "name": "gblSetClockMode",
++    "nargs": 2,
++    "convention": "cdecl",
++    "hash": 3374627277
++  },
++  {
++    "id": 4617,
++    "name": "gblSetPhysicalCenter",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 1182823220
++  },
++  {
++    "id": 4618,
++    "name": "gblGetLocalStatus",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 1348938801
++  },
++  {
++    "id": 4619,
++    "name": "gblGetDebugStatus",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 3952213149
++  },
++  {
++    "id": 4620,
++    "name": "gblSetPhysicalRange",
++    "nargs": 3,
++    "convention": "cdecl",
++    "hash": 3057728002
++  },
++  {
++    "id": 4621,
++    "name": "gblGetDeviceFirstID",
++    "nargs": 0,
++    "convention": "cdecl",
++    "hash": 1513945465
++  },
++  {
++    "id": 4622,
++    "name": "gbSetInterfacePortAddress",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 2269040560
++  },
++  {
++    "id": 4623,
++    "name": "gblSetSupportScreenMode",
++    "nargs": 1,
++    "convention": "cdecl",
++    "hash": 3013497092
+   }
+ ]
+diff --git a/src/main.watx b/src/main.watx
+index 40594738b..c00c6cda0 100644
+--- a/src/main.watx
++++ b/src/main.watx
+@@ -77,6 +77,7 @@
+ (include "09a7g-video-icm.wat")
+ (include "09a7h-video-mciavi.wat")
+ (include "09a7i-video-mciwnd.wat")
++(include "09a7j-gamebios.wat")
+ (include "09a8-handlers-directx.wat")
+ (include "09a8b-handlers-opengl.wat")
+ (include "09a8c-gl-encoder.wat")
+diff --git a/test/run.js b/test/run.js
+index 4179f8ed6..a1b29a237 100644
+--- a/test/run.js
++++ b/test/run.js
+@@ -2353,6 +2353,17 @@ async function main() {
+         scheduledInput.push({ batch, action: 'dump-scrollbar',
+           axis: parts[2] === 'v' ? 'v' : 'h', label: parts[3] || '',
+           target: parts[4] || '' });
++      } else if (kind === 'gun') {
++        // B:gun:SLOT:OP[:X:Y] — host light gun SLOT (1|2) for The House of the
++        // Dead's built-in gamebios (lib/hod1-gamebios.js). OP: shoot:X:Y (one
++        // whole trigger pull at fractions 0..1 of the view), reload (an
++        // off-screen pull), start (a START press), down:X:Y / up (hold and
++        // release the trigger), stats (log the device's poll/edge counters).
++        const slot = parseInt(parts[2]);
++        const op = parts[3] || 'stats';
++        if (slot !== 1 && slot !== 2) throw new Error('gun SLOT must be 1 or 2');
++        if (!['shoot', 'reload', 'start', 'down', 'up', 'stats'].includes(op)) throw new Error(`gun: unknown OP ${op}`);
++        scheduledInput.push({ batch, action: 'gun', slot, op, x: parseFloat(parts[4]), y: parseFloat(parts[5]) });
+       } else if (kind === 'png') {
+         // B:png:PATH — write a PNG snapshot of renderer.canvas at this batch.
+         scheduledInput.push({ batch, action: 'png', path: parts.slice(2).join(':') });
+@@ -6019,6 +6030,14 @@ async function main() {
+           `tracks=${result.firstTrack}-${result.lastTrack} (${result.audioTracks.length} audio, lazy)`);
+         drive = String.fromCharCode(drive.charCodeAt(0) + 1);
+       }
++    } else if (ASSET_ENTRY && ASSET_ENTRY.cdAudio && ASSET_ENTRY.cdAudio.trackFiles) {
++      // Per-track music files (lib/cd-track-files.js): lengths come from the
++      // files' headers, so MCI status and timing match the page.
++      const CdTrackFiles = require('../lib/cd-track-files');
++      const disc = await CdTrackFiles.mountFromConfig(ctx.vfs, ASSET_ENTRY.cdAudio,
++        CdTrackFiles.nodeIo(appAsset));
++      console.log(`[cd] mounted track files -> ${disc.root} tracks=${disc.firstTrack}-${disc.lastTrack} ` +
++        `(${disc.audioTracks.length} audio${disc.missingTracks.length ? `, missing ${disc.missingTracks.join(',')}` : ''})`);
+     } else if (ASSET_ENTRY && ASSET_ENTRY.cdAudio) {
+       // A registered app's CD is mounted by the page (lib/browser-shell.js)
+       // at its own letter and label; do the same so --app sees the same drive.
+@@ -6242,6 +6261,15 @@ async function main() {
+       } catch (_) {}
+     }
+ 
++    const hod1Cfg = (APP_ENTRY && APP_ENTRY.hod1Gamebios) || (ASSET_ENTRY && ASSET_ENTRY.hod1Gamebios);
++    if (hod1Cfg) {
++      const opts = typeof hod1Cfg === 'object' ? hod1Cfg : { freePlay: true };
++      const info = require('../lib/hod1-gamebios').applyConfigOverlay(ctx.vfs, opts);
++      if (info && info.applied) {
++        console.log(`[hod1-gamebios] ${info.path}: P1=${info.p1} P2=${info.p2} freePlay=${info.freePlay}`);
++      }
++    }
++
+   }
+ 
+   // Return addresses up the EBP chain, as a one-line list. The existing walker
+@@ -9912,6 +9940,17 @@ async function main() {
+         } else {
+           logs.push(`[input] wait-canvas-dark-pixels TIMEOUT ${dark} not in ${ev.min}..${ev.max} at batch ${batch}`);
+         }
++      } else if (ev.action === 'gun') {
++        const gamebios = require('../lib/hod1-gamebios');
++        const gun = gamebios.input();
++        if (ev.op === 'shoot') gun.shoot(ev.slot, ev.x, ev.y);
++        else if (ev.op === 'reload') gun.reload(ev.slot);
++        else if (ev.op === 'start') gun.pressStart(ev.slot);
++        else if (ev.op === 'down') gun.set(ev.slot, { x: ev.x, y: ev.y, offscreen: false, trigger: true });
++        else if (ev.op === 'up') gun.set(ev.slot, { trigger: false });
++        const where = ev.op === 'shoot' || ev.op === 'down' ? ` (${ev.x},${ev.y})` : '';
++        const stats = gamebios.lastDevice ? JSON.stringify(gamebios.lastDevice.stats()) : 'no device yet';
++        logs.push(`[input] gun ${ev.slot} ${ev.op}${where} at batch ${batch} ${stats}`);
+       } else if (ev.action === 'png' && renderer && renderer.canvas) {
+         try {
+           if (typeof renderer.repaint === 'function') renderer.repaint();
+diff --git a/test/test-cd-audio-mci.js b/test/test-cd-audio-mci.js
+index eb237ea54..83a07e7c6 100644
+--- a/test/test-cd-audio-mci.js
++++ b/test/test-cd-audio-mci.js
+@@ -212,7 +212,10 @@ setImmediate(() => {
+   assert.strictEqual(source.buffer.length, 44100);
+   assert(Math.abs(source.buffer.getChannelData(0)[0] - 0.5) < 0.0001);
+   assert(Math.abs(source.buffer.getChannelData(1)[0] + 0.5) < 0.0001);
+-  assert(source.connections.includes(ac._wineWaveBus), 'CD-DA should use the Wave mixer bus');
++  // CD-DA plays through the CD line's gain (aux volume) into the master,
++  // independent of the Wave line.
++  assert(source.connections.includes(ac._wineCdBus), 'CD-DA should use the CD aux bus');
++  assert(ac._wineCdBus.connections.includes(ac._wineMaster), 'the CD aux bus should feed the master bus');
+ 
+   ac.currentTime = 10.5;
+   dv.setUint32(status + 8, 2, true); // MCI_STATUS_POSITION
+diff --git a/test/test-cd-track-files.js b/test/test-cd-track-files.js
+new file mode 100644
+index 000000000..a0f7ee153
+--- /dev/null
++++ b/test/test-cd-track-files.js
+@@ -0,0 +1,174 @@
++#!/usr/bin/env node
++'use strict';
++
++// CD audio from one compressed file per track (lib/cd-track-files.js), as
++// The House of the Dead's repack ships it: lengths from the Ogg headers, MCI
++// string commands in TMSF the way that game sends them, decodeAudioData
++// playback through the CD aux bus, the aux CD line's volume, and the single
++// capturable output (lib/audio-output.js).
++
++const assert = require('assert');
++const CdTrackFiles = require('../lib/cd-track-files');
++const WineAudioOutput = require('../lib/audio-output');
++const { createAudioHost } = require('../lib/host-audio');
++const { hasPageScript } = require('./browser-runtime-scripts');
++
++assert(hasPageScript('lib/cd-track-files.js'));
++assert(hasPageScript('lib/audio-output.js'));
++
++// ---- Ogg length probe ----------------------------------------------------
++const oggPage = (headerType, granule, serial, payload) => {
++  const out = new Uint8Array(28 + payload.length);
++  out.set([0x4F, 0x67, 0x67, 0x53, 0, headerType]);
++  const dv = new DataView(out.buffer);
++  dv.setBigUint64(6, BigInt.asUintN(64, BigInt(granule)), true);
++  dv.setUint32(14, serial, true);
++  out[26] = 1;
++  out[27] = payload.length;
++  out.set(payload, 28);
++  return out;
++};
++const vorbisIdent = rate => {
++  const p = new Uint8Array(30);
++  p.set([1, 0x76, 0x6F, 0x72, 0x62, 0x69, 0x73]);
++  const dv = new DataView(p.buffer);
++  p[11] = 2;
++  dv.setUint32(12, rate, true);
++  return p;
++};
++const head = oggPage(2, 0, 77, vorbisIdent(44100));
++const tail = new Uint8Array([
++  ...oggPage(0, 44100 * 2.5, 77, new Uint8Array(10)),
++  ...oggPage(0, 44100 * 9, 99, new Uint8Array(10)),   // another stream
++  ...oggPage(4, -1, 77, new Uint8Array(10)),          // no packet ends here
++]);
++assert.deepStrictEqual(CdTrackFiles.oggStreamInfo(head),
++  { codec: 'vorbis', serial: 77, channels: 2, rate: 44100, preSkip: 0 });
++assert.strictEqual(CdTrackFiles.oggDurationSeconds(head, tail), 2.5);
++assert.strictEqual(CdTrackFiles.oggDurationSeconds(new Uint8Array(40), tail), null);
++assert.strictEqual(CdTrackFiles.trackPath('Music/Track%02d.ogg', 3), 'Music/Track03.ogg');
++assert.strictEqual(CdTrackFiles.trackPath('t{N}-{NN}.ogg', 7), 't7-07.ogg');
++
++// ---- Mount: track 1 data, 2 and 3 audio, 4 missing ------------------------
++(async () => {
++  const fileBytes = { 'Track02.ogg': [head, tail], 'Track03.ogg': [head, oggPage(4, 44100, 77, new Uint8Array(4))] };
++  const loads = [];
++  const vfs = { dirs: new Set() };
++  const disc = await CdTrackFiles.mountFromConfig(vfs, {
++    trackFiles: 'Track%02d.ogg', firstTrack: 1, lastTrack: 4, dataTracks: [1], drive: 'D', volumeLabel: 'HOTD',
++  }, {
++    resolve: name => name,
++    probe: async name => fileBytes[name] ? { head: fileBytes[name][0], tail: fileBytes[name][1] } : null,
++    load: async name => { loads.push(name); return new Uint8Array([1, 2, 3]); },
++  });
++  assert.deepStrictEqual(disc.tracks.map(t => [t.number, t.isAudio, t.discStartSector, t.playableSectors]),
++    [[1, false, 0, 300], [2, true, 300, 188], [3, true, 488, 75], [4, false, 563, 300]]);
++  assert.deepStrictEqual(disc.missingTracks, [4]);
++  assert.strictEqual(vfs.driveTypes.get('d'), 5);
++  assert.strictEqual(vfs.cdAudioDrives.get('d'), disc);
++  assert.deepStrictEqual(loads, [], 'mounting reads only headers');
++
++  // ---- MCI through host-audio with a fake AudioContext ------------------
++  class FakeNode {
++    constructor() { this.connections = []; this.gain = { value: 1 }; }
++    connect(node) { this.connections.push(node); return node; }
++    disconnect() { this.disconnected = true; }
++  }
++  class FakeSource extends FakeNode {
++    constructor(ac) { super(); this.ac = ac; this.buffer = null; }
++    start(...args) { this.startArgs = args; this.ac.started.push(this); }
++    stop() { this.stopped = true; }
++  }
++  const decodes = [];
++  const ac = {
++    currentTime: 10, state: 'running', destination: new FakeNode(), started: [],
++    createGain: () => new FakeNode(),
++    createAnalyser: () => Object.assign(new FakeNode(), { fftSize: 256 }),
++    createBufferSource() { return new FakeSource(this); },
++    decodeAudioData(bytes) {
++      decodes.push(bytes.byteLength);
++      return Promise.resolve({ duration: 2.5, numberOfChannels: 2, sampleRate: 44100, length: 110250 });
++    },
++    resume() { return Promise.resolve(); },
++  };
++  const registered = [];
++  WineAudioOutput.onOutput(detail => registered.push(detail));
++
++  const memory = new ArrayBuffer(0x1000);
++  const mem = new Uint8Array(memory);
++  const readStr = (ptr, max = 4096) => {
++    let value = '';
++    while (ptr && mem[ptr] && value.length < max) value += String.fromCharCode(mem[ptr++]);
++    return value;
++  };
++  const ctx = { vfs, _audioCtx: ac, getMemory: () => memory, sharedAudio: {}, sharedMixer: {} };
++  let imports;
++  const audio = createAudioHost(ctx, {
++    readStr, readStrW: readStr, readVfsFile: () => null, readVfsFileAsync: () => Promise.resolve(null),
++    profileNow: () => 0, profileEvent: () => {}, getHost: () => imports,
++  });
++  imports = audio.imports;
++  const mci = command => {
++    for (let i = 0; i < command.length; i++) mem[0x40 + i] = command.charCodeAt(i);
++    mem[0x40 + command.length] = 0;
++    mem[0x200] = 0;
++    const err = imports.mci_string(0x40, 0x200, 128);
++    return { err, ret: readStr(0x200) };
++  };
++
++  assert.strictEqual(imports.aux_cd_present(), 1, 'a mounted CD drive provides the aux CD line');
++  assert.deepStrictEqual(mci('open cdaudio'), { err: 0, ret: '' });
++  assert.deepStrictEqual(mci('set cdaudio time format tmsf'), { err: 0, ret: '' });
++  assert.deepStrictEqual(mci('status cdaudio number of tracks'), { err: 0, ret: '4' });
++  assert.deepStrictEqual(mci('status cdaudio length track 2'), { err: 0, ret: '00:02:38' });
++  assert.deepStrictEqual(mci('status cdaudio length track 9').err, 0x113);
++  assert.deepStrictEqual(mci('status cdaudio media present'), { err: 0, ret: 'true' });
++  assert.deepStrictEqual(mci('status cdaudio mode'), { err: 0, ret: 'stopped' });
++  assert.deepStrictEqual(mci('status cdaudio time format'), { err: 0, ret: 'tmsf' });
++
++  // "play cdaudio from %d to %d": whole tracks in TMSF.
++  assert.deepStrictEqual(mci('play cdaudio from 2 to 3'), { err: 0, ret: '' });
++  assert.deepStrictEqual(mci('status cdaudio mode'), { err: 0, ret: 'playing' });
++  await new Promise(resolve => setImmediate(resolve));
++  await new Promise(resolve => setImmediate(resolve));
++  assert.deepStrictEqual(loads, ['Track02.ogg'], 'play fetches only the requested track');
++  assert.deepStrictEqual(decodes, [3]);
++  assert.strictEqual(ac.started.length, 1);
++  const first = ac.started[0];
++  // 2.5 s rounds up to 188 sectors; the whole decoded buffer plays.
++  assert.deepStrictEqual(first.startArgs, [10], 'whole track 2 from its start');
++  assert(first.connections.includes(ac._wineCdBus), 'CD audio plays through the CD aux bus');
++  assert(ac._wineCdBus.connections.includes(ac._wineMaster), 'the CD bus feeds the master, not the wave line');
++
++  ac.currentTime = 11;
++  assert.deepStrictEqual(mci('status cdaudio position'), { err: 0, ret: '02:00:01:00' });
++  assert.deepStrictEqual(mci('status cdaudio current track'), { err: 0, ret: '2' });
++
++  // A mid-track TMSF start seeks inside the decoded buffer (no second decode).
++  assert.deepStrictEqual(mci('play cdaudio from 2:00:01:30 to 3'), { err: 0, ret: '' });
++  await new Promise(resolve => setImmediate(resolve));
++  await new Promise(resolve => setImmediate(resolve));
++  assert.strictEqual(ac.started.length, 2);
++  assert(first.stopped, 'a new play stops the previous one');
++  assert.deepStrictEqual(ac.started[1].startArgs, [11, 1.4, 2.5 - 1.4]);
++  assert.deepStrictEqual(decodes, [3], 'the decoded track is cached');
++
++  // auxSetVolume(AUX_MAPPER, ...) via host bus 3 scales the CD bus.
++  imports.audio_mixer_set_volume(3, 0x6DB66DB6);
++  assert(Math.abs(ac._wineCdBus.gain.value - 0x6DB6 / 0xFFFF) < 1e-6);
++  assert.strictEqual(imports.audio_mixer_get_volume(3) >>> 0, 0x6DB66DB6);
++
++  // The single output is the master the CD and wave buses feed.
++  assert.strictEqual(WineAudioOutput.getOutputNode(), ac._wineMaster);
++  assert.strictEqual(WineAudioOutput.getContext(), ac);
++  assert.strictEqual(registered.length, 1);
++  assert.strictEqual(registered[0].node, ac._wineMaster);
++  const ready = await WineAudioOutput.whenReady();
++  assert.strictEqual(ready.node, ac._wineMaster);
++
++  assert.deepStrictEqual(mci('stop cdaudio wait'), { err: 0, ret: '' });
++  assert.deepStrictEqual(mci('status cdaudio mode'), { err: 0, ret: 'stopped' });
++  assert.deepStrictEqual(mci('close cdaudio wait'), { err: 0, ret: '' });
++  audio.pumpWaveOutCompletions();
++  console.log('PASS track-file CD audio: Ogg lengths, TMSF MCI strings, decoded playback, aux volume, output node');
++})().catch(error => { console.error(error); process.exit(1); });
+diff --git a/test/test-directsound-pan-law.js b/test/test-directsound-pan-law.js
+new file mode 100644
+index 000000000..7faef00f2
+--- /dev/null
++++ b/test/test-directsound-pan-law.js
+@@ -0,0 +1,71 @@
++#!/usr/bin/env node
++'use strict';
++
++// DirectSound's pan law on browser voices and in the headless tap: pan is the
++// attenuation (hundredths of a dB) of the far channel, the near channel stays
++// at full level, so a centred mono effect is 0 dB in both speakers. Primary
++// buffer SetVolume is the device's wave level (mixer bus 1).
++
++const assert = require('assert');
++const { createAudioHost } = require('../lib/host-audio');
++
++class FakeParam { constructor(v) { this.value = v; } }
++class FakeNode {
++  constructor(kind) { this.kind = kind; this.connections = []; this.gain = new FakeParam(1); }
++  connect(node, output = 0, input = 0) { this.connections.push({ node, output, input }); return node; }
++  disconnect() { this.connections = []; }
++}
++const ac = {
++  currentTime: 1, state: 'running', sampleRate: 44100, destination: new FakeNode('destination'),
++  createGain: () => new FakeNode('gain'),
++  createAnalyser: () => Object.assign(new FakeNode('analyser'), { fftSize: 256 }),
++  createChannelSplitter: () => new FakeNode('splitter'),
++  createChannelMerger: () => new FakeNode('merger'),
++  createStereoPanner: () => { throw new Error('the DirectSound pan stage should be used'); },
++  resume: () => Promise.resolve(),
++};
++const memory = new ArrayBuffer(0x1000);
++const ctx = { _audioCtx: ac, getMemory: () => memory, sharedAudio: {}, sharedMixer: {} };
++const audio = createAudioHost(ctx, {
++  readStr: () => '', readStrW: () => '', readVfsFile: () => null,
++  readVfsFileAsync: () => Promise.resolve(null), profileNow: () => 0, profileEvent: () => {},
++  getHost: () => audio.imports,
++});
++const host = audio.imports;
++
++const id = host.voice_open(11025, 1, 8);
++const v = ctx._voices._map[id];
++assert(v.pan && v.pan.input, 'voices get the DirectSound pan stage');
++assert.strictEqual(v.gain.connections[0].node, v.pan.input, 'voice gain feeds the pan stage input');
++assert.strictEqual(v.pan.input.channelCount, 2);
++assert.strictEqual(v.pan.input.channelCountMode, 'explicit');
++assert.strictEqual(v.pan.input.channelInterpretation, 'speakers', 'mono up-mixes to both channels');
++const split = v.pan.input.connections[0].node;
++const [toLeft, toRight] = split.connections;
++assert.deepStrictEqual([toLeft.output, toRight.output], [0, 1]);
++const left = toLeft.node, right = toRight.node;
++const gains = () => [left.gain.value, right.gain.value];
++const near = (a, b) => Math.abs(a - b) < 1e-9;
++
++assert.deepStrictEqual(gains(), [1, 1], 'centre is full level on both sides');
++host.voice_set_pan(id, 5000);
++assert(near(left.gain.value, Math.pow(10, -2.5)) && right.gain.value === 1, 'right pan attenuates the left');
++host.voice_set_pan(id, -2000);
++assert(left.gain.value === 1 && near(right.gain.value, 0.1), 'left pan attenuates the right by 20 dB');
++host.voice_set_pan(id, 10000);
++assert.deepStrictEqual(gains(), [0, 1], 'DSBPAN_RIGHT silences the left');
++host.voice_set_pan(id, -10000);
++assert.deepStrictEqual(gains(), [1, 0], 'DSBPAN_LEFT silences the right');
++
++// Primary-buffer volume: the wave line under every voice.
++host.dsound_primary_volume_db(-733);
++const level = Math.round(Math.pow(10, -733 / 2000) * 0xFFFF);
++assert.strictEqual(host.audio_mixer_get_volume(1) >>> 0, ((level << 16) | level) >>> 0);
++assert(near(ac._wineWaveBus.gain.value, level / 0xFFFF), 'the wave bus carries the primary level');
++host.dsound_primary_volume_db(-10000);
++assert.strictEqual(ac._wineWaveBus.gain.value, 0);
++host.dsound_primary_volume_db(0);
++assert.strictEqual(ac._wineWaveBus.gain.value, 1);
++host.voice_close(id);
++audio.pumpWaveOutCompletions();
++console.log('PASS DirectSound pan law (0 dB centre, far-channel attenuation) and primary volume as the wave level');
+diff --git a/test/test-directsound-volume-pan.js b/test/test-directsound-volume-pan.js
+index 34a0129aa..0d76a890e 100644
+--- a/test/test-directsound-volume-pan.js
++++ b/test/test-directsound-volume-pan.js
+@@ -24,6 +24,7 @@ const extraWat = String.raw`
+       voice_stop: () => 0,
+       voice_close: () => 0,
+       voice_get_pos: () => 0,
++      dsound_primary_volume_db: value => events.push(['primary', value]),
+     },
+   });
+   e.init_dx_com_thunks();
+@@ -125,5 +126,13 @@ const extraWat = String.raw`
+   for (const obj of [original, duplicate, noControls]) assert.strictEqual(bufferCall('Release', obj), 0);
+   const fresh = create(0xc0);
+   get('Volume', fresh, 0); get('Pan', fresh, 0);
+-  console.log('PASS DirectSound volume/pan state, lazy playback, duplication, validation, stack and slot reuse');
++  // A primary buffer's volume is the device's wave level (THOTD sets -733),
++  // not the gain of the primary's own voice.
++  [20, 0x81, 0, 0, 0].forEach((v, i) => e.guest_write32(desc + 4*i, v)); // PRIMARYBUFFER | CTRLVOLUME
++  assert.strictEqual(call('IDirectSound_CreateSoundBuffer', [root, desc, out, 0], 20), 0);
++  const primary = e.guest_read32(out);
++  assert.strictEqual(bufferCall('SetVolume', primary, -733), 0);
++  get('Volume', primary, -733);
++  assert.deepStrictEqual(events.splice(0), [['primary', -733]], 'primary SetVolume moves the device level only');
++  console.log('PASS DirectSound volume/pan state, lazy playback, duplication, validation, stack, slot reuse and primary device level');
+ })().catch(error => { console.error(error); process.exitCode = 1; });
+diff --git a/tools/callback-ownership-census.json b/tools/callback-ownership-census.json
+index 123e30ee0..8cef779d1 100644
+--- a/tools/callback-ownership-census.json
++++ b/tools/callback-ownership-census.json
+@@ -283,17 +283,17 @@
+     {
+       "file": "lib/apps.js",
+       "name": "host-file",
+-      "sha256": "5a438ebd6c312a99f0f638d3cc57336885d4daa707b9bb03d227de008cafbd54",
++      "sha256": "e16d8bfbbcb2aa73ad5818e5e28ff59d8fcb974b55bebd6ada73a083cb3d0663",
+       "kind": "host-entry",
+-      "reason": "Conservative lexical host boundary match; entire file retained for alias, exception and restoration review. Review 20261021: Mad Bomber metadata previously reviewed. Entire delta from seal at 2ae81e402 to 80f8278a adds only Hock local selector/EXE/required manifest data (b000885e); no executable callback producer, restoration or lifetime change. Whole-file inventory and ownership pending retained. See docs/reviews/army-host-census-reconcile-20261021.md. Integration 20261022: Expanded worker cache review: WC3 configuration adds a boolean layout opt-in only; no callback or context restoration.",
++      "reason": "Conservative lexical host boundary match; entire file retained for alias, exception and restoration review. Review 20261021: Mad Bomber metadata previously reviewed. Entire delta from seal at 2ae81e402 to 80f8278a adds only Hock local selector/EXE/required manifest data (b000885e); no executable callback producer, restoration or lifetime change. Whole-file inventory and ownership pending retained. See docs/reviews/army-host-census-reconcile-20261021.md. Integration 20261022: Expanded worker cache review: WC3 configuration adds a boolean layout opt-in only; no callback or context restoration. Review 20261024 (hod1): adds the local hod1 probe entry (THOTD.EXE + manifest), data only; no callback producer, restoration or lifetime change. Review 20261024 (hod1 2p): adds the hod1Gamebios THOTD.CFG overlay option to the hod1 entry, data only; no callback producer, restoration or lifetime change. Local HOD1 runtime build (house-of-the-dead-recompilation runtime/berrry/patches): hash re-sealed for a patch-series edit that left every boundary field unchanged; ownership still pending.",
+       "ownership": "pending"
+     },
+     {
+       "file": "lib/browser-shell.js",
+       "name": "host-file",
+-      "sha256": "91bc8086de848cf900a8f96fe0e187458776cbb108271acc5cedb07c70cf0eb2",
++      "sha256": "65b353a90998ba62b64dc712b5a727f30dba3b1bd405733e778f6981550e3620",
+       "kind": "host-entry",
+-      "reason": "Conservative lexical host boundary match; entire file retained for alias, exception and restoration review. Startup review a339395: pending queue retains launch options; only bypassSingleApp tracked children bypass parent-exit scheduling. Entire delta from seal at 2ae81e402 to 80f8278a is nullish launchOpts normalization (52c165ee): supplied object/callback identity and showCmd zero survive; queue, restart, cancellation, beforeRun and onExit paths unchanged. No new guest continuation identity or ownership certification. See docs/reviews/army-host-census-reconcile-20261021.md.",
++      "reason": "Conservative lexical host boundary match; entire file retained for alias, exception and restoration review. Startup review a339395: pending queue retains launch options; only bypassSingleApp tracked children bypass parent-exit scheduling. Entire delta from seal at 2ae81e402 to 80f8278a is nullish launchOpts normalization (52c165ee): supplied object/callback identity and showCmd zero survive; queue, restart, cancellation, beforeRun and onExit paths unchanged. No new guest continuation identity or ownership certification. See docs/reviews/army-host-census-reconcile-20261021.md. Review 20261024 (hod1 2p): applies an in-memory VFS byte patch to c:\\thotd.cfg before guest startup when app.hod1Gamebios is set; synchronous VFS buffer replacement only, no guest callback, continuation, or restoration change. Local HOD1 runtime build (house-of-the-dead-recompilation runtime/berrry/patches): hash re-sealed for a patch-series edit that left every boundary field unchanged; ownership still pending.",
+       "ownership": "pending"
+     },
+     {
+@@ -323,17 +323,17 @@
+     {
+       "file": "lib/host-audio.js",
+       "name": "host-file",
+-      "sha256": "00e02890ff3010cb514bbff3e946d9cbc8c00d8cba2d2966a16950e585574bdb",
++      "sha256": "1e8295b21a5a13b500394d4da5a97e712fcb68f5e6a9b266009ccb1654e1b41d",
+       "kind": "host-entry",
+-      "reason": "Conservative lexical host boundary match; entire file retained for alias, exception and restoration review. MIDI lifecycle/timing review 20261020: immutable registration retains callback, instance, exports and routing owner; function queue guards reentrancy and retries busy/throw, browser pump guards await and removes only the same head. Window backpressure retains head; changed owner is rejected; event DONE rejects mutex encoding. Completion removes pending ownership before notification; drain detaches old queue and close retires handle before notification. Fractional timing remainder and running/queued division restrictions reviewed; no invocation token or nonlocal coverage claimed.",
++      "reason": "Conservative lexical host boundary match; entire file retained for alias, exception and restoration review. MIDI lifecycle/timing review 20261020: immutable registration retains callback, instance, exports and routing owner; function queue guards reentrancy and retries busy/throw, browser pump guards await and removes only the same head. Window backpressure retains head; changed owner is rejected; event DONE rejects mutex encoding. Completion removes pending ownership before notification; drain detaches old queue and close retires handle before notification. Fractional timing remainder and running/queued division restrictions reviewed; no invocation token or nonlocal coverage claimed. Review 20261024 (HOD1 G integration): CD bus routed directly to master, DirectSound primary volume sets Wave line, voice pan uses DirectSound attenuation; output context and callback ownership remain pending.",
+       "ownership": "pending"
+     },
+     {
+       "file": "lib/host-imports.js",
+       "name": "host-file",
+-      "sha256": "1bc869ea2d7645e2a9e09a10f2611cd5e6cd8eb7c27e660eb4d02310a25c5e60",
++      "sha256": "bb0aebe7146137d5baf72151021ef07f3abffe5c21166d2ee8713f17a55387ee",
+       "kind": "host-entry",
+-      "reason": "Conservative whole-file host boundary inventory. LockFile review: process exit synchronously closes disk handles before beep shutdown and ctx.onExit/snapshot handoff; this releases final-owner locks and pending read reservations, rejecting late opens without invoking guest callbacks. Adopted live-parent handles remain separately owned until that parent exits. Existing onExit callback and other invocation ownership remain pending. SetLocalTime review: synchronous process calendar offset state is shared through host context construction; no guest callbacks, suspended invocation or context restoration added. Process-alias review 20261021: default process_ctl returns explicit unsupported/invalid errors for new operations; it creates no object, invokes no callback and restores no guest context. Startup review a339395: process_spawn default adds forceSpawn/showCmd parameters and still returns unsupported zero; no retained callback added. Integration 20261022: Queued GL review: owned immutable command snapshots may outlive the producer import; borrowed/query batches retain their existing broker lease. Pre-GDI synchronization awaits ordered render admission before readback and ownership release, without invoking or restoring guest context. Teardown drains admitted work before renderer retirement. OLEAUT32 review 20261022: the sole host delta from accepted main 63d563df is ordinal 8 mapping to existing VariantInit plus its comment. resolve_ordinal decodes the DLL name, selects the existing API ID synchronously and returns it; it neither invokes that handler nor reenters guest execution, retains callback/context/owner state, writes a guest stack, suspends, or restores a context. Existing unresolved bookkeeping and failure paths are unchanged. This source pin is not invocation-ownership certification; all existing pending lifetimes and nonlocal restrictions remain.",
++      "reason": "Conservative whole-file host boundary inventory. LockFile review: process exit synchronously closes disk handles before beep shutdown and ctx.onExit/snapshot handoff; this releases final-owner locks and pending read reservations, rejecting late opens without invoking guest callbacks. Adopted live-parent handles remain separately owned until that parent exits. Existing onExit callback and other invocation ownership remain pending. SetLocalTime review: synchronous process calendar offset state is shared through host context construction; no guest callbacks, suspended invocation or context restoration added. Process-alias review 20261021: default process_ctl returns explicit unsupported/invalid errors for new operations; it creates no object, invokes no callback and restores no guest context. Startup review a339395: process_spawn default adds forceSpawn/showCmd parameters and still returns unsupported zero; no retained callback added. Integration 20261022: Queued GL review: owned immutable command snapshots may outlive the producer import; borrowed/query batches retain their existing broker lease. Pre-GDI synchronization awaits ordered render admission before readback and ownership release, without invoking or restoring guest context. Teardown drains admitted work before renderer retirement. OLEAUT32 review 20261022: the sole host delta from accepted main 63d563df is ordinal 8 mapping to existing VariantInit plus its comment. resolve_ordinal decodes the DLL name, selects the existing API ID synchronously and returns it; it neither invokes that handler nor reenters guest execution, retains callback/context/owner state, writes a guest stack, suspends, or restores a context. Existing unresolved bookkeeping and failure paths are unchanged. This source pin is not invocation-ownership certification; all existing pending lifetimes and nonlocal restrictions remain. GAMEBIOS review 20261024: adds synchronous leaf import gamebios_call delegating to lib/hod1-gamebios.js; reads host input block and writes translated output ints to linear memory without invoking guest callbacks, yielding, or restoring guest context.",
+       "ownership": "pending"
+     },
+     {
+diff --git a/tools/check-silent-stubs.js b/tools/check-silent-stubs.js
+index 4e1f866d4..ab344370b 100644
+--- a/tools/check-silent-stubs.js
++++ b/tools/check-silent-stubs.js
+@@ -99,8 +99,8 @@ const digest = crypto.createHash('sha256')
+ // The inventory is a ratchet, not approval of its existing entries. Historical
+ // count changes and their behavior rationale live in
+ // docs/silent-handler-inventory.md; executable policy and the pin stay here.
+-const EXPECTED_COUNT = 241;
+-const EXPECTED_SHA256 = '3ebdf58bfc06f3d2fea1133cb8883dc91cf6aca7b95e7aad4ca4601155988d76';
++const EXPECTED_COUNT = 240;
++const EXPECTED_SHA256 = '16cf0eebff455f9866503fba9ba592eb9c9db6f097db94f040cae77a99a1e8b8';
+ 
+ const pinLines = () => [
+   `const EXPECTED_COUNT = ${quiet.length};`,
+diff --git a/tools/gen_api_table.js b/tools/gen_api_table.js
+index 1deeab2f5..087502464 100644
+--- a/tools/gen_api_table.js
++++ b/tools/gen_api_table.js
+@@ -1480,6 +1480,38 @@ const extra = [
+   { name: 'fputc', nargs: 2, convention: 'cdecl' },
+   { name: 'DirectSoundCreate8', nargs: 3 },
+   { name: 'IDirectSound8_VerifyCertification', nargs: 2 },
++  // GAMEBIOS.DLL — Sega light-gun driver (The House of the Dead, 1998 PC).
++  // All 30 exports are __cdecl and route through src/09a7j-gamebios.wat.
++  { name: 'gbInitDeviceDriver', nargs: 0, convention: 'cdecl' },
++  { name: 'gbGetDriverVersion', nargs: 0, convention: 'cdecl' },
++  { name: 'gbSetPortAddress', nargs: 1, convention: 'cdecl' },
++  { name: 'gblGetDriverVersion', nargs: 0, convention: 'cdecl' },
++  { name: 'gblGetButtonStatus', nargs: 1, convention: 'cdecl' },
++  { name: 'gblGetCursorPosition', nargs: 3, convention: 'cdecl' },
++  { name: 'gblGetCursorPositionX', nargs: 1, convention: 'cdecl' },
++  { name: 'gblGetCursorPositionY', nargs: 1, convention: 'cdecl' },
++  { name: 'gblGetScreenWidth', nargs: 0, convention: 'cdecl' },
++  { name: 'gblGetScreenHeight', nargs: 0, convention: 'cdecl' },
++  { name: 'gblTriggerFlashlight', nargs: 0, convention: 'cdecl' },
++  { name: 'gblTriggerFeedbackSignal', nargs: 1, convention: 'cdecl' },
++  { name: 'gblGetDeviceStatus', nargs: 2, convention: 'cdecl' },
++  { name: 'gblSetScreenMode', nargs: 1, convention: 'cdecl' },
++  { name: 'gblSetSamplingMode', nargs: 2, convention: 'cdecl' },
++  { name: 'gblSetFlashlightMode', nargs: 2, convention: 'cdecl' },
++  { name: 'gblSetFeedbackTiming', nargs: 3, convention: 'cdecl' },
++  { name: 'gblSetClockSource', nargs: 1, convention: 'cdecl' },
++  { name: 'gblSetLocalStatus', nargs: 3, convention: 'cdecl' },
++  { name: 'gblSetDebugStatus', nargs: 3, convention: 'cdecl' },
++  { name: 'gblSetPixelRatioX', nargs: 2, convention: 'cdecl' },
++  { name: 'gblSetPixelRatioY', nargs: 2, convention: 'cdecl' },
++  { name: 'gblSetClockMode', nargs: 2, convention: 'cdecl' },
++  { name: 'gblSetPhysicalCenter', nargs: 3, convention: 'cdecl' },
++  { name: 'gblGetLocalStatus', nargs: 3, convention: 'cdecl' },
++  { name: 'gblGetDebugStatus', nargs: 3, convention: 'cdecl' },
++  { name: 'gblSetPhysicalRange', nargs: 3, convention: 'cdecl' },
++  { name: 'gblGetDeviceFirstID', nargs: 0, convention: 'cdecl' },
++  { name: 'gbSetInterfacePortAddress', nargs: 1, convention: 'cdecl' },
++  { name: 'gblSetSupportScreenMode', nargs: 1, convention: 'cdecl' },
+ ];
+ for (const api of extra) {
+   const ownsHandler = Object.prototype.hasOwnProperty.call(api, 'handler');
+diff --git a/tools/hod1-two-player-proof.js b/tools/hod1-two-player-proof.js
+new file mode 100644
+index 000000000..c6cecf383
+--- /dev/null
++++ b/tools/hod1-two-player-proof.js
+@@ -0,0 +1,191 @@
++#!/usr/bin/env node
++'use strict';
++
++// Opt-in real-game acceptance. Requires the user's original HOD1 files mounted
++// by a running dev server; never changes guest memory or the original files.
++// node tools/hod1-two-player-proof.js http://127.0.0.1:8097 NEW_OUTPUT_DIR
++// CHROME may override the installed browser path. Output contains private
++// game screenshots: keep the output directory outside version control.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const crypto = require('node:crypto');
++const cp = require('node:child_process');
++const puppeteer = require('puppeteer');
++const root = path.resolve(__dirname, '..');
++const [baseUrl, output] = process.argv.slice(2);
++assert(baseUrl && output, 'usage: hod1-two-player-proof.js BASE_URL NEW_OUTPUT_DIR');
++const out = path.resolve(output);
++assert(!fs.existsSync(out), 'output directory must be new');
++fs.mkdirSync(out, { recursive: true });
++const pause = ms => new Promise(r => setTimeout(r, ms));
++const hash = b => crypto.createHash('sha256').update(b).digest('hex');
++const report = { startedAt: new Date().toISOString(), outcome: 'failed',
++  command: process.argv.slice(1), sourceCommit: cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
++  sourceDirty: cp.execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim(),
++  states: [], resources: [], screenshots: [] };
++const logs = [];
++let browser, page;
++
++async function state(name) {
++  const value = await page.evaluate(() => {
++    const app = (typeof runningApps !== 'undefined' ? runningApps : []).find(a => a.name === 'hod1');
++    const wine = app?.wine || (typeof shell !== 'undefined' && shell.currentWine);
++    if (!wine?.memory) return null;
++    const dv = new DataView(wine.memory.buffer);
++    const wa = va => RegionMap.GUEST_BASE + va - 0x400000;
++    const i32 = va => dv.getInt32(wa(va), true);
++    const u8 = va => dv.getUint8(wa(va));
++    const i16 = va => dv.getInt16(wa(va), true);
++    return { coi: crossOriginIsolated, shared: hod1Input.shared,
++      worker: !!wine.guestWorker, running: wine.running,
++      // 0x41ae5c reads the pause-menu flag; 0x41afc7 clears it.
++      mode: i32(0x5ced98), paused: i32(0x5cd358), gunPresent: i32(0x5cd354),
++      devices: [i32(0xd5b200), i32(0xd5b204)],
++      freePlayCfg: i32(0xd5b35c), freePlayLatched: i32(0xda0b8c),
++      players: [0, 1].map(p => ({ state: i32(0xd9f05c + p * 0xcc),
++        // 0x435664..0x43567a initializes current life (+0x10) and
++        // maximum life (+0x14) from CFG. +8 is flags, NOT life.
++        life: i32(0xd9f068 + p * 0xcc), maxLife: i32(0xd9f06c + p * 0xcc),
++        flags: u8(0xd9f060 + p * 0xcc), bullets: u8(0xd9f099 + p * 0xcc),
++        aim: [i16(0xd9f5e0 + p * 0x1c), i16(0xd9f5e2 + p * 0x1c)],
++        shotAt: [i16(0xd9f5e4 + p * 0x1c), i16(0xd9f5e6 + p * 0x1c)],
++        gun: [0, 4, 8, 12, 16, 20].map(o => i32(0xc721b0 + p * 0x18 + o)) })),
++      deviceStats: Hod1Gamebios.lastDevice?.stats() || null,
++      wasmIdentity: globalThis.WINE_WASM_IDENTITY || null,
++      fetchedExe: globalThis.__hod1ProofExe || null };
++  });
++  report.states.push({ name, at: new Date().toISOString(), value });
++  console.log(name, JSON.stringify(value));
++  return value;
++}
++async function canvasBox() {
++  return page.$$eval('canvas', cs => cs.map(c => {
++    const r = c.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height };
++  }).sort((a, b) => b.width * b.height - a.width * a.height)[0]);
++}
++async function screenshot(name) {
++  await page.screenshot({ path: path.join(out, name + '.png'), clip: await canvasBox() });
++  report.screenshots.push(name + '.png');
++}
++async function move(x, y, steps = 1) {
++  const b = await canvasBox();
++  await page.mouse.move(b.x + b.width * x, b.y + b.height * y, { steps });
++}
++async function click(x, y) {
++  await move(x, y); await page.mouse.down(); await pause(150); await page.mouse.up();
++}
++async function gun(slot, op, x, y, viaPost = false) {
++  await page.evaluate(({ slot, op, x, y, viaPost }) => {
++    if (!viaPost) {
++      if (op === 'shoot') hod1Input.shoot(slot, x, y);
++      else if (op === 'reload') hod1Input.reload(slot);
++      else hod1Input.pressStart(slot);
++    } else {
++      const edge = op === 'start' ? [{ start: true }, { start: false }]
++        : [{ x, y, trigger: true, offscreen: op === 'reload' }, { trigger: false }];
++      for (const s of edge) window.postMessage({ type: 'hod1-input', slot, state: s }, location.origin);
++    }
++  }, { slot, op, x, y, viaPost });
++  await pause(300);
++  return state(`${op}-p${slot}`);
++}
++function active(s) {
++  assert(s && s.gunPresent === 1, 'GAMEBIOS initialized');
++  assert.deepEqual(s.devices, [5, 6]);
++  for (const p of s.players) {
++    assert.equal(p.state, 5, 'player must be joined, not attract/dead');
++    assert(p.life > 0, 'joined player must have positive life');
++    assert(p.bullets > 0, 'joined player must have ammunition');
++  }
++}
++function independent(before, after, slot, expectedAim) {
++  active(after);
++  const p = slot - 1, other = 1 - p;
++  assert.equal(after.players[p].bullets, before.players[p].bullets - 1, 'shot consumes only shooter ammunition');
++  assert.equal(after.players[other].bullets, before.players[other].bullets, 'other ammunition unchanged');
++  assert.deepEqual(after.players[p].aim, expectedAim);
++  assert.deepEqual(after.players[p].shotAt, expectedAim);
++  assert.deepEqual(after.players[other].aim, before.players[other].aim, 'other aim unchanged');
++}
++async function main() {
++  const pending = [];
++  const bound = setTimeout(() => { console.error('90s acceptance timeout'); browser?.close(); }, 90000);
++  try {
++    browser = await puppeteer.launch({ executablePath: process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
++      headless: true, args: ['--mute-audio'], defaultViewport: { width: 1280, height: 900 } });
++    report.browser = await browser.version();
++    page = await browser.newPage();
++    await page.evaluateOnNewDocument(() => {
++      const originalFetch = globalThis.fetch;
++      globalThis.fetch = async function (...args) {
++        const response = await originalFetch.apply(this, args);
++        if (/\/THOTD\.EXE(?:\?|$)/i.test(response.url)) {
++          response.clone().arrayBuffer().then(async bytes => {
++            const digest = await crypto.subtle.digest('SHA-256', bytes);
++            globalThis.__hod1ProofExe = { url: response.url, bytes: bytes.byteLength,
++              sha256: [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, '0')).join('') };
++          }).catch(e => { globalThis.__hod1ProofExe = { error: String(e) }; });
++        }
++        return response;
++      };
++    });
++    page.on('console', m => logs.push(`${m.type()}: ${m.text()}`));
++    page.on('pageerror', e => logs.push(`pageerror: ${e.stack}`));
++    page.on('response', res => {
++      if (/\/wine-assembly\.wasm(?:\?|$)|\/THOTD\.EXE(?:\?|$)/i.test(res.url())) {
++        pending.push(res.buffer().then(b => report.resources.push({ url: res.url(), status: res.status(), bytes: b.length, sha256: hash(b) }))
++          .catch(e => report.resources.push({ url: res.url(), status: res.status(), error: String(e) })));
++      }
++    });
++    await page.goto(baseUrl.replace(/\/$/, '') + '/index.html?app=hod1&debug&perf-stream', { waitUntil: 'load', timeout: 30000 });
++    // The front-end responds to its mouse independently of player devices.
++    // Keyboard-only navigation in the old validator remained in attract mode.
++    await pause(6000); await click(.5, .5); await pause(2200);
++    await screenshot('01-main-menu');
++    await move(0, 0, 20); await pause(500); await move(.5, .46, 30); await pause(700);
++    await click(.5, .46); await pause(1500); await screenshot('02-arcade');
++    await pause(14000);
++    const initial = await state('p1-before-p2-join');
++    assert.equal(initial.players[0].state, 5);
++    assert(initial.players[0].life > 0);
++    assert.equal(initial.players[1].state, 9);
++    const joined = await gun(2, 'shoot', .70, .50, true);
++    active(joined); await screenshot('03-both-joined');
++    const p1 = await gun(1, 'shoot', .30, .60);
++    independent(joined, p1, 1, [-99, -38]); await screenshot('04-p1-shot');
++    const p2 = await gun(2, 'shoot', .75, .45, true);
++    independent(p1, p2, 2, [124, 19]); await screenshot('05-p2-shot');
++    const p1b = await gun(1, 'shoot', .25, .50);
++    independent(p2, p1b, 1, [-124, 0]); await screenshot('06-p1-second-shot');
++    const r1 = await gun(1, 'reload');
++    active(r1); assert.equal(r1.players[0].bullets, 6); assert.equal(r1.players[1].bullets, p1b.players[1].bullets);
++    assert.deepEqual(r1.players[0].gun.slice(2, 4), [1023, 1023]);
++    const r2 = await gun(2, 'reload', undefined, undefined, true);
++    active(r2); assert.equal(r2.players[1].bullets, 6); assert.equal(r2.players[0].bullets, 6);
++    assert.deepEqual(r2.players[1].gun.slice(2, 4), [1023, 1023]); await screenshot('07-both-reloaded');
++    const paused = await gun(2, 'start', undefined, undefined, true);
++    assert.notEqual(paused.paused, 0, 'START opens pause'); await screenshot('08-p2-start-pause');
++    const resumed = await gun(2, 'start', undefined, undefined, true);
++    assert.equal(resumed.paused, 0, 'second START resumes');
++    assert.equal(resumed.deviceStats[1].startPulses, 2); await screenshot('09-p2-start-resume');
++    await Promise.all(pending);
++    report.exeIdentity = resumed.fetchedExe;
++    report.wasmIdentity = resumed.wasmIdentity;
++    assert.equal(report.exeIdentity?.sha256, hash(fs.readFileSync(path.join(root, 'test/binaries/candidates/hod1/THOTD.EXE'))), 'loaded EXE equals original disk input');
++    assert.equal(report.wasmIdentity?.sha256, hash(fs.readFileSync(path.join(root, 'build/wine-assembly.wasm'))), 'loaded WASM equals local build');
++    report.outcome = 'passed';
++    report.summary = 'Original HOD1: two joined players with positive life, independent aim/ammunition, individual off-screen reload, P2 START pause/resume.';
++  } catch (e) {
++    report.error = e.stack;
++    if (page && !page.isClosed()) { await state('failure').catch(() => {}); await screenshot('failure').catch(() => {}); }
++    throw e;
++  } finally {
++    clearTimeout(bound); await browser?.close();
++    report.finishedAt = new Date().toISOString();
++    fs.writeFileSync(path.join(out, 'console.log'), logs.join('\n') + '\n');
++    fs.writeFileSync(path.join(out, 'result.json.tmp'), JSON.stringify(report, null, 2) + '\n');
++    fs.renameSync(path.join(out, 'result.json.tmp'), path.join(out, 'result.json'));
++  }
++}
++main().catch(e => { console.error(e.stack); process.exitCode = 1; });

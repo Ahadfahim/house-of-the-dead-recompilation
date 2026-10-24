@@ -7,5 +7,7 @@
 # 0003: runtime-owned; lets the adapter's same-origin iframe embedder register
 # the visitor's in-memory game folder as an app (blob: URLs, no server copy).
 0003-hod1-runtime-let-a-same-origin-embedder-register-an-.patch
-# Later: the two-light-gun patch (hod1-2p) and the audio patch (hod1-audio)
-# go here as further format-patch files once their branches land.
+# 0004 combines reviewed F commits b91b40909, 2b1b7266e, b8a4d60e3
+# and G commits 1685053fb, 0cd174e03, bcce520da, resolving their overlap
+# in lib/apps.js and the callback census. No game assets are in the patch.
+0004-hod1-input-audio-combined.patch

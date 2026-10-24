@@ -3,10 +3,8 @@
 # Dead (1998 PC). Entry points: scripts/build-runtime.sh and
 # scripts/build-runtime.ps1. See docs/RUNTIME.md.
 #
-#   1. init runtime/berrry/upstream at the commit its gitlink pins, with LF
-#      line endings (berrry's build gates SHA-256 its vendored WATX compiler,
-#      so a core.autocrlf=true checkout fails the build);
-#   2. reset it to that commit and apply runtime/berrry/patches/series;
+#   1. find the pinned upstream commit, without changing its working tree;
+#   2. create a new, owned build worktree with LF endings and apply the patches;
 #   3. install upstream's npm deps (no install scripts, no browser download);
 #   4. build build/wine-assembly{,.compat}.wasm with upstream tools/build.sh;
 #   5. build the TypeScript adapter and stage the static bundle in
@@ -31,9 +29,10 @@ done
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 SUB_REL="runtime/berrry/upstream"
-SUB="$ROOT/$SUB_REL"
+VENDOR_SUB="$ROOT/$SUB_REL"
 PATCHES="$HERE/patches"
 DIST="$ROOT/runtime/dist"
+WORK_ROOT="$HERE/.build"
 log() { printf '[build-runtime] %s\n' "$*"; }
 die() { printf '[build-runtime] ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -45,31 +44,38 @@ cd "$ROOT"
 # ---- 1. submodule at the pinned commit, LF only ----------------------------
 PIN="$(git ls-files -s -- "$SUB_REL" | awk '$1 == "160000" { print $2 }')"
 [ -n "$PIN" ] || die "$SUB_REL is not a submodule in the index"
-if [ ! -e "$SUB/.git" ]; then
+if [ ! -e "$VENDOR_SUB/.git" ]; then
+  if [ -d "$VENDOR_SUB" ] && [ -n "$(ls -A "$VENDOR_SUB")" ]; then
+    die "$SUB_REL has files but no Git metadata; preserve them and initialise the submodule separately"
+  fi
   log "initialising $SUB_REL (shallow) at $PIN"
   git -c core.autocrlf=false -c core.eol=lf submodule update --init --depth 1 -- "$SUB_REL"
 fi
+if ! git -C "$VENDOR_SUB" cat-file -e "$PIN^{commit}" 2>/dev/null; then
+  log "fetching pinned commit $PIN"
+  git -C "$VENDOR_SUB" fetch --depth 1 origin "$PIN"
+fi
+mkdir -p "$WORK_ROOT"
+rm -rf "$WORK_ROOT"/berrry-* "$HERE/.scratch-integration"
+git -C "$VENDOR_SUB" worktree prune
+SUB="$WORK_ROOT/upstream-worktree"
+if [ ! -e "$SUB/.git" ]; then
+  rm -rf "$SUB"
+  log "creating owned build worktree $SUB at $PIN; $SUB_REL is left untouched"
+  git -C "$VENDOR_SUB" -c core.autocrlf=false -c core.eol=lf worktree add -q --detach "$SUB" "$PIN"
+else
+  log "resetting owned build worktree $SUB to $PIN; $SUB_REL is left untouched"
+fi
 git -C "$SUB" config core.autocrlf false
 git -C "$SUB" config core.eol lf
-if ! git -C "$SUB" cat-file -e "$PIN^{commit}" 2>/dev/null; then
-  log "fetching pinned commit $PIN"
-  git -C "$SUB" fetch --depth 1 origin "$PIN"
+git -C "$SUB" checkout -f -q --detach "$PIN"
+git -C "$SUB" reset -q --hard "$PIN"
+git -C "$SUB" clean -fdq
+# A global Windows core.autocrlf setting must not corrupt the source bytes that
+# berrry's provenance gate hashes. Refuse a bad checkout before patching it.
+if git -C "$SUB" ls-files --eol | awk -F'\t' '$1 ~ /^i\/lf / && $1 ~ / w\/crlf / { bad=1 } END { exit !bad }'; then
+  die "owned build checkout has CRLF source files; configure Git for LF and rerun"
 fi
-log "resetting $SUB_REL to $PIN"
-git -C "$SUB" -c advice.detachedHead=false checkout -q -f --detach "$PIN"
-# Untracked, non-ignored files only (files earlier patches added); upstream's
-# .gitignore keeps node_modules/ and build/ across rebuilds.
-git -C "$SUB" clean -q -fd
-
-# A checkout made before core.autocrlf=false (or by another tool) can still
-# hold CRLF copies of LF blobs. Rewrite exactly those from the index.
-crlf_list="$(mktemp)"
-git -C "$SUB" ls-files --eol | awk -F'\t' '$1 ~ /^i\/lf / && $1 ~ / w\/crlf / { print $2 }' > "$crlf_list"
-if [ -s "$crlf_list" ]; then
-  log "re-checking out $(wc -l < "$crlf_list") CRLF file(s) as LF"
-  (cd "$SUB" && while IFS= read -r f; do rm -f -- "$f"; git checkout -q -- "$f"; done < "$crlf_list")
-fi
-rm -f "$crlf_list"
 
 # ---- 2. patch series --------------------------------------------------------
 PATCH_IDS=()
@@ -98,13 +104,15 @@ else
 fi
 
 # ---- 4. wasm ----------------------------------------------------------------
-# The stamp covers the pin and every applied patch's bytes, so a series change
-# always rebuilds; an unchanged series reuses the last build.
+# The stamp covers the pin and every applied patch's bytes plus build tools, so
+# a series or build-script change always rebuilds; an unchanged series reuses
+# the last build.
 stamp="$(cd "$PATCHES" && node -e "
   const c = require('crypto'), fs = require('fs');
   const h = c.createHash('sha256').update(process.argv[1]);
   for (const p of process.argv.slice(2)) h.update(p).update(fs.readFileSync(p));
-  process.stdout.write(h.digest('hex'));" "$PIN" "${PATCH_IDS[@]}")"
+  process.stdout.write(h.digest('hex'));" "$PIN" "${PATCH_IDS[@]}" \
+  "$HERE/tools/reseal-census.cjs" "$HERE/tools/reset-dist.cjs" "$HERE/tools/stage-bundle.cjs" "$HERE/build.sh")"
 if [ "$FORCE_WASM" = 1 ] || [ ! -f "$SUB/build/wine-assembly.wasm" ] || \
    [ ! -f "$SUB/build/wine-assembly.compat.wasm" ] || \
    [ "$(cat "$SUB/build/.hod1-stamp" 2>/dev/null || true)" != "$stamp" ]; then
@@ -127,7 +135,7 @@ if [ "$(cat "$RT/node_modules/.hod1-lock-sha256" 2>/dev/null || true)" != "$rt_s
   printf '%s' "$rt_sum" > "$RT/node_modules/.hod1-lock-sha256"
 fi
 log "compiling the hod1 adapter (tsc)"
-rm -rf "$DIST"
+node "$HERE/tools/reset-dist.cjs" "$DIST"
 (cd "$RT" && node node_modules/typescript/bin/tsc -p hod1/tsconfig.json)
 log "staging runtime/dist"
 node "$HERE/tools/stage-bundle.cjs" --upstream "$SUB" --dist "$DIST" --pin "$PIN" \
