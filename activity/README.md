@@ -181,7 +181,7 @@ interface RuntimeAdapter {
 
 ## Verification
 
-- `npm ci && npm run build && npm test && npm run typecheck` from `activity/`: 218 unit tests, type checks and production build passed on 2026-10-24.
+- `npm ci && npm run build && npm test && npm run typecheck` from `activity/`: 227 unit tests, type checks and production build passed on 2026-10-24.
 - **Genuine original game, hosted Play:** two separate desktop Chrome 155 processes passed 36 checks on local loopback. Both players clicked **Play**, with no folder chooser or hidden file input. Only the elected host downloaded the 211 game files (255,888,866 payload bytes); the guest downloaded none. All 211 persisted files matched the manifest's SHA-256 and size. A warm relaunch in the same browser profile booted the same original EXE/WASM with zero game-file requests or bytes transferred.
 - That genuine run also verified independent aim and ammunition, each player's own reload, Player 2 pause/resume, changing decoded video at about 30 fps, non-silent decoded game audio, guest socket reconnect with working controls/audio/video, and no duplicate streaming resources or uncaught exceptions.
 - **Genuine failure regressions:** account replacement during a paused download passed 7 checks (download aborted before release, no stale runtime or encoders); same-size cached-palette corruption passed 6 checks (one repair download, correct bytes in the running game); a failed host download passed 7 checks (next Play participant became host, original host received genuine gameplay audio/video as Player 2).
