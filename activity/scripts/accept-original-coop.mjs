@@ -3,10 +3,11 @@
 //
 //   npm run build             # produces server/dist
 //   npm run accept:original   # [-- --game <HOD1 folder>] [--runtime-dist <dir>] [--out <evidence dir>] [--headed]
+//   npm run accept:original -- --hosted --game-pack <private prepared pack> [--scenario replaced-host|cache-corruption]
 //
 // Proves the complete end-to-end co-op loop through two separate Chrome processes:
-//   1. Host selects local HOD1 folder via the Activity's folder input and boots THOTD.EXE to Title.
-//   2. Guest joins over WebSocket as Guest · Player 2 and receives live H.264/VP8 video + Opus audio.
+//   1. Hosted mode uses normal Play; local-folder mode remains a separate diagnostic.
+//   2. Guest joins over WebSocket as Player 2 and receives genuine H.264/VP8 video + Opus audio.
 //   3. Host navigates Title -> Main Menu -> Arcade using only outer #viewport mouse movements/clicks.
 //   4. Guest joins Arcade as Player 2, fires, reloads (right-click), and pauses/unpauses (Enter)
 //      using only outer #viewport mouse/keyboard events over the live WebSocket relay.
@@ -32,6 +33,11 @@ const opt = (name, fallback) => {
   return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
 };
 const headed = argv.includes('--headed');
+const hostedMode = argv.includes('--hosted');
+const scenario = opt('scenario', 'coop');
+if (!['coop', 'replaced-host', 'cache-corruption'].includes(scenario) || (scenario !== 'coop' && !hostedMode)) {
+  throw new Error('--scenario must be coop, or replaced-host/cache-corruption with --hosted');
+}
 
 const defaultOutDir = path.join(os.tmpdir(), `hod1-original-coop-${Date.now()}`);
 const outDir = path.resolve(opt('out', defaultOutDir));
@@ -67,6 +73,14 @@ function findRuntimeDist() {
     );
   }
   return path.resolve(found);
+}
+
+function findGamePack() {
+  const pack = opt('game-pack', process.env.HOD1_GAME_PACK_DIR ?? '');
+  if (!pack || !existsSync(path.join(pack, 'manifest.json')) || !existsSync(path.join(pack, 'files'))) {
+    throw new Error('--hosted needs --game-pack <private prepared pack> or HOD1_GAME_PACK_DIR');
+  }
+  return path.resolve(pack);
 }
 
 function findChrome() {
@@ -197,6 +211,9 @@ class Page {
     this.pending = new Map();
     this.console = [];
     this.exceptions = [];
+    this.network = new Map();
+    this.fileChoosers = [];
+    this.pausedRequests = [];
     ws.on('message', (data) => {
       const msg = JSON.parse(data.toString());
       if (msg.id !== undefined) {
@@ -211,6 +228,27 @@ class Page {
       } else if (msg.method === 'Runtime.exceptionThrown') {
         const d = msg.params.exceptionDetails;
         this.exceptions.push((d.exception?.description ?? d.text ?? 'exception').slice(0, 400));
+      } else if (msg.method === 'Page.fileChooserOpened') {
+        this.fileChoosers.push({ mode: msg.params.mode });
+      } else if (msg.method === 'Network.requestWillBeSent') {
+        const url = new URL(msg.params.request.url);
+        if (url.pathname.startsWith('/api/game-assets/')) {
+          this.network.set(msg.params.requestId, { path: url.pathname, method: msg.params.request.method, bytes: 0, receivedBytes: 0, status: null });
+        }
+      } else if (msg.method === 'Network.responseReceived') {
+        const request = this.network.get(msg.params.requestId);
+        if (request) Object.assign(request, { status: msg.params.response.status, fromDiskCache: msg.params.response.fromDiskCache === true });
+      } else if (msg.method === 'Network.dataReceived') {
+        const request = this.network.get(msg.params.requestId);
+        if (request) request.receivedBytes += msg.params.dataLength;
+      } else if (msg.method === 'Network.loadingFinished') {
+        const request = this.network.get(msg.params.requestId);
+        if (request) Object.assign(request, { bytes: msg.params.encodedDataLength, finished: true });
+      } else if (msg.method === 'Network.loadingFailed') {
+        const request = this.network.get(msg.params.requestId);
+        if (request) Object.assign(request, { failed: msg.params.errorText, canceled: msg.params.canceled === true });
+      } else if (msg.method === 'Fetch.requestPaused') {
+        this.pausedRequests.push(msg.params);
       }
     });
   }
@@ -255,6 +293,7 @@ class Page {
       const b = [...document.querySelectorAll('button')].find((e) => e.textContent.startsWith(${JSON.stringify(prefix)}));
       if (!b || b.disabled) return null;
       const r = b.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return null;
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     })()`);
     if (point === null) return false;
@@ -286,6 +325,7 @@ class Page {
     return [x, y];
   }
   async setDirectoryInput(dirPath) {
+    if (hostedMode) throw new Error('File injection is forbidden in hosted acceptance');
     const res = await this.send('Runtime.evaluate', {
       expression: 'window.__acc?.fileInput || document.querySelector(\'input[type="file"]\')',
       returnByValue: false,
@@ -309,6 +349,17 @@ class Page {
     });
     const count = await waitChange;
     return Number(count) > 0;
+  }
+  assetRequests() {
+    return [...this.network.values()].filter((r) => r.path.startsWith('/api/game-assets/v/'));
+  }
+  async releaseAssetResponses() {
+    const pending = this.pausedRequests.splice(0);
+    for (const request of pending) {
+      try { await this.send('Fetch.continueResponse', { requestId: request.requestId }); }
+      catch { /* An already canceled response needs no continuation. */ }
+    }
+    await this.send('Fetch.disable');
   }
 }
 
@@ -359,6 +410,8 @@ class Browser {
     await this.page.send('Page.enable');
     await this.page.send('DOM.enable');
     await this.page.send('Runtime.enable');
+    await this.page.send('Network.enable');
+    await this.page.send('Page.setInterceptFileChooserDialog', { enabled: true });
     await this.page.send('Page.addScriptToEvaluateOnNewDocument', { source: PAGE_SCRIPT });
     this.version = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).Browser;
     return this.page;
@@ -391,8 +444,10 @@ const PAGE_SCRIPT = `(() => {
   // Force pickGameFolder() to use the DOM <input type="file" webkitdirectory> fallback (matching
   // a cross-origin Discord Activity iframe) so CDP DOM.setFileInputFiles can populate the local
   // game directory without opening a native OS dialog.
-  try { delete Window.prototype.showDirectoryPicker; } catch (_) {}
-  try { window.showDirectoryPicker = undefined; } catch (_) {}
+  if (!${JSON.stringify(hostedMode)}) {
+    try { delete Window.prototype.showDirectoryPicker; } catch (_) {}
+    try { window.showDirectoryPicker = undefined; } catch (_) {}
+  }
 
   const acc = (window.__acc = {
     objs: {},
@@ -402,13 +457,23 @@ const PAGE_SCRIPT = `(() => {
     fileInput: null,
   });
   const origInputClick = HTMLInputElement.prototype.click;
+  acc.pickerCalls = 0;
   HTMLInputElement.prototype.click = function (...args) {
     if (this.type === 'file') {
+      acc.pickerCalls++;
       acc.fileInput = this;
-      return;
+      if (!${JSON.stringify(hostedMode)}) return;
     }
     return origInputClick.apply(this, args);
   };
+  if (typeof window.showDirectoryPicker === 'function') {
+    const originalPicker = window.showDirectoryPicker.bind(window);
+    window.showDirectoryPicker = (...args) => { acc.pickerCalls++; return originalPicker(...args); };
+  }
+  acc.downloadProgressObserved = false;
+  new MutationObserver(() => {
+    if (document.querySelector('#overlay progress')) acc.downloadProgressObserved = true;
+  }).observe(document, { childList: true, subtree: true });
   const live = {
     VideoEncoder: (o) => o.state !== 'closed',
     VideoDecoder: (o) => o.state !== 'closed',
@@ -649,16 +714,172 @@ const num = (stats, re) => {
   return m ? Number(m[1]) : NaN;
 };
 
+async function joinGuest(page, url) {
+  await page.goto(url);
+  await until(async () => hostedMode ? page.clickButton('Play') :
+    ((await page.clickButton('Join without a runtime')) || (await page.clickButton('Join as viewer only'))), 15000, 'guest join button');
+  await until(async () => (await ui(page)).role === 'Guest · Player 2', 30000, 'guest role badge');
+}
+
+async function checkNoPickers(page, phase) {
+  const dom = await page.eval(`({ calls: window.__acc.pickerCalls, inputs: document.querySelectorAll('input[type="file"]').length })`);
+  check(`${phase}: no folder chooser, file-input injection or hidden file input`,
+    dom.calls === 0 && dom.inputs === 0 && page.fileChoosers.length === 0, JSON.stringify({ ...dom, nativeChoosers: page.fileChoosers.length }));
+}
+
+async function checkHostedDelivery({ host, guest, urlFor }) {
+  const manifest = state.hosted.manifest;
+  const hostFiles = host.assetRequests(), guestFiles = guest.assetRequests();
+  state.hosted.network = { coldHost: hostFiles, coldGuest: guestFiles };
+  const byPath = new Map(manifest.files.map(f => [`/api/game-assets/v/${manifest.version}/${f.path.split('/').map(encodeURIComponent).join('/')}`, f]));
+  const coldComplete = hostFiles.length === manifest.files.length && new Set(hostFiles.map(r => r.path)).size === manifest.files.length && hostFiles.every(r => {
+    const file = byPath.get(r.path);
+    return file && r.status === 200 && r.finished && r.receivedBytes === file.size;
+  });
+  check('cold hosted launch downloads exactly the manifest game files in the elected host only',
+    coldComplete && guestFiles.length === 0,
+    `host ${hostFiles.length}/${manifest.files.length} files, ${hostFiles.reduce((sum, r) => sum + r.receivedBytes, 0)}/${manifest.totalBytes} payload bytes; guest ${guestFiles.length} files`);
+  check('host displayed download progress', await host.eval('window.__acc.downloadProgressObserved') === true);
+  await checkNoPickers(host, 'cold host Play');
+  await checkNoPickers(guest, 'guest Play');
+
+  // Read every persisted cache entry and hash its actual bytes; never seed or alter the cache.
+  const cacheAudit = await host.eval(`(async () => {
+    const names = (await caches.keys()).filter(n => n.startsWith('hod1-assets-'));
+    const cache = await caches.open(${JSON.stringify(`hod1-assets-${manifest.version}`)});
+    const files = [];
+    for (const key of await cache.keys()) {
+      const response = await cache.match(key);
+      const bytes = await response.arrayBuffer();
+      const hash = await crypto.subtle.digest('SHA-256', bytes);
+      files.push({ path: new URL(key.url).pathname.split('/').slice(2).map(decodeURIComponent).join('/'),
+        size: bytes.byteLength, sha256: [...new Uint8Array(hash)].map(v => v.toString(16).padStart(2, '0')).join('') });
+    }
+    return { names, files };
+  })()`);
+  state.hosted.cache = cacheAudit;
+  const cached = new Map(cacheAudit.files.map(f => [f.path, f]));
+  check('browser persisted every hosted file with the exact manifest size and SHA-256',
+    cached.size === manifest.files.length && manifest.files.every(f => cached.get(f.path)?.size === f.size && cached.get(f.path)?.sha256 === f.sha256),
+    `${cached.size}/${manifest.files.length} verified cached files`);
+
+  // End the guest session before the host leaves, so it is not intentionally promoted to host.
+  await guest.goto('about:blank');
+  await until(async () => (await ui(host)).roster.length === 1, 10000, 'guest session disposal');
+  const beforeWarm = host.assetRequests().length;
+  await host.goto(urlFor('alice', 'Alice', `warm-${Date.now()}`));
+  await until(() => host.clickButton('Play'), 15000, 'warm relaunch normal Play');
+  await until(async () => (await ui(host)).role === 'Host · Player 1' && num((await ui(host)).stats, /encode\s+\S+\s+(\d+) fps/) > 5,
+    180000, 'warm hosted game boot');
+  const warmIdentity = await host.eval('window.__acc.readIdentity()');
+  const warmFiles = host.assetRequests().slice(beforeWarm);
+  state.hosted.warm = { network: warmFiles, identity: warmIdentity, ui: await ui(host) };
+  check('warm same-profile Play boots genuine HOD1 with zero game-file network requests or bytes',
+    warmFiles.length === 0 && warmIdentity?.exe?.sha256 === state.identity?.exe?.sha256 &&
+    warmIdentity?.wasm?.sha256 === state.identity?.wasm?.sha256,
+    `file requests=${warmFiles.length}, bytes=${warmFiles.reduce((sum, r) => sum + r.receivedBytes, 0)}`);
+  await checkNoPickers(host, 'warm host Play');
+  const resources = await live(host);
+  check('warm relaunch keeps one host stream, audio context and room connection',
+    resources.VideoEncoder === 1 && resources.AudioEncoder === 1 && resources.AudioContext === 1 && resources.WebSocket === 1,
+    JSON.stringify(resources));
+  await host.screenshot('08-warm-hosted-relaunch.png');
+}
+
+async function checkReplacedHost({ host, guest: replacement, urlFor }) {
+  log('--- replaced-host lifecycle gate: pause real asset responses, replace account, then release');
+  await host.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/game-assets/v/*', requestStage: 'Response' }] });
+  await host.goto(urlFor('alice', 'Alice'));
+  await until(() => host.clickButton('Play'), 15000, 'original host Play');
+  await until(() => host.pausedRequests.length > 0, 30000, 'actual asset response paused');
+  await host.eval('window.__acc.downloadSignal = window.__hod1?.downloadAbort?.signal');
+  check('original host was downloading actual game assets before account replacement',
+    (await ui(host)).role === 'Host · Player 1' && host.assetRequests().length > 0);
+  await host.screenshot('race01-original-download-paused.png');
+  await replacement.goto(urlFor('alice', 'Alice'));
+  await until(() => replacement.clickButton('Play'), 15000, 'replacement normal Play');
+  await until(async () => (await ui(replacement)).role === 'Host · Player 1', 30000, 'replacement elected host');
+  await until(async () => /another tab/.test((await ui(host)).status), 10000, 'old account connection closed as replaced');
+  await sleep(700);
+  const canceledBeforeRelease = host.assetRequests().filter(r => r.canceled).length;
+  const abortedBeforeRelease = await host.eval('window.__acc.downloadSignal?.aborted === true');
+  await host.releaseAssetResponses();
+  await until(async () => num((await ui(replacement)).stats, /encode\s+\S+\s+(\d+) fps/) > 5,
+    180000, 'replacement host boot');
+  // Give an erroneous stale continuation enough time to finish and expose an encoder/iframe.
+  await sleep(5000);
+  const old = { ui: await ui(host), resources: await live(host),
+    iframes: await host.eval('document.querySelectorAll(\'iframe[title="The House of the Dead runtime"]\').length'),
+    canceledBeforeRelease, abortedBeforeRelease, network: host.assetRequests() };
+  state.hosted.replacedHost = { old, replacement: { ui: await ui(replacement), resources: await live(replacement) } };
+  check('replaced downloading host aborts its download before delayed responses are released', abortedBeforeRelease,
+    `signal aborted=${abortedBeforeRelease}; ${canceledBeforeRelease} network requests canceled before release`);
+  check('replaced downloading host never boots or encodes after delayed responses resume',
+    old.resources.VideoEncoder === 0 && old.resources.AudioEncoder === 0 && old.iframes === 0 && !old.ui.stats.startsWith('HOST'),
+    JSON.stringify({ resources: old.resources, iframes: old.iframes, status: old.ui.status, stats: old.ui.stats }));
+  await checkNoPickers(host, 'replaced host');
+  await checkNoPickers(replacement, 'replacement Play');
+  await host.screenshot('race02-original-after-release.png');
+  await replacement.screenshot('race03-replacement-host.png');
+}
+
+async function checkCacheCorruption({ host, urlFor }) {
+  const manifest = state.hosted.manifest;
+  const file = manifest.files.find(f => f.path.toUpperCase() === 'TITLE.PAL');
+  if (!file) throw new Error('Cache corruption gate requires TITLE.PAL in the real manifest');
+  // Intentional test-only storage fault. The profile is unique to this run, and no
+  // runtime inputs, guest memory, source game files or server pack are modified.
+  const corrupted = await host.eval(`(async () => {
+    const cache = await caches.open(${JSON.stringify(`hod1-assets-${manifest.version}`)});
+    const request = (await cache.keys()).find(r => new URL(r.url).pathname.endsWith('/TITLE.PAL'));
+    if (!request) throw new Error('TITLE.PAL was not cached');
+    const response = await cache.match(request);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    bytes[0] ^= 255;
+    await cache.put(request, new Response(bytes, { headers: response.headers }));
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return { size: bytes.byteLength, sha256: [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, '0')).join('') };
+  })()`);
+  check('controlled cached palette corruption keeps its original size but changes SHA-256',
+    corrupted.size === file.size && corrupted.sha256 !== file.sha256, JSON.stringify(corrupted));
+  const before = host.assetRequests().length;
+  await host.goto(urlFor('alice', 'Alice', `corruption-${Date.now()}`));
+  await until(() => host.clickButton('Play'), 15000, 'corrupted-cache normal Play');
+  await until(async () => {
+    const current = await ui(host);
+    return num(current.stats, /encode\s+\S+\s+(\d+) fps/) > 5 || /integrity|SHA-256|corrupt/i.test(current.overlay + current.log.join(' '));
+  }, 180000, 'verified recovery or explicit integrity failure');
+  const loaded = await host.eval(`(async () => {
+    const win = document.querySelector('iframe[title="The House of the Dead runtime"]')?.contentWindow;
+    const wine = win?.wineShell?.runningApps?.[0]?.wine;
+    const data = wine?._helpCtx?.vfs?.files?.get('c:\\\\title.pal')?.data;
+    if (!data) return { running: Boolean(wine?.running), palette: null };
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return { running: Boolean(wine?.running), palette: { size: data.byteLength,
+      sha256: [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, '0')).join('') } };
+  })()`);
+  const current = await ui(host);
+  state.hosted.cacheCorruption = { file, corrupted, loaded, ui: current, repairRequests: host.assetRequests().slice(before) };
+  const explicitFailure = !loaded.running && /integrity|SHA-256|corrupt/i.test(current.overlay + current.log.join(' '));
+  check('same-size corrupt cached game data is repaired or rejected before runtime boot',
+    loaded.palette?.sha256 === file.sha256 || explicitFailure,
+    JSON.stringify({ expected: file.sha256, loaded, repairRequests: host.assetRequests().slice(before).length, overlay: current.overlay }));
+  await checkNoPickers(host, 'corrupted-cache Play');
+  await host.screenshot('corruption01-relaunch-result.png');
+}
+
 // ---- main ---------------------------------------------------------------------------------
 
-const state = { server: null, browsers: [], serverLog: '', gameplay: null, identity: null };
+const state = { server: null, browsers: [], serverLog: '', gameplay: null, identity: null, hosted: null, clientDist: null };
 
 async function main() {
   const chromePath = findChrome();
-  const gameDir = findGameDir();
   const runtimeDist = findRuntimeDist();
+  const gamePack = hostedMode ? findGamePack() : null;
+  const gameDir = gamePack ? path.join(gamePack, 'files') : findGameDir();
   const palettes = loadPalettes(gameDir);
   const clientDist = mkdtempSync(path.join(os.tmpdir(), 'hod1-client-orig-'));
+  state.clientDist = clientDist;
   const serverEntry = path.join(root, 'server', 'dist', 'index.js');
   if (!existsSync(serverEntry)) throw new Error('server/dist/index.js missing: run `npm run build` first');
 
@@ -683,6 +904,7 @@ async function main() {
       PORT: String(port),
       HOD1_STATIC_DIR: clientDist,
       HOD1_RUNTIME_DIST: runtimeDist,
+      ...(gamePack ? { HOD1_GAME_PACK_DIR: gamePack } : {}),
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -707,7 +929,16 @@ async function main() {
 
   const instance = `orig-${Math.random().toString(36).slice(2, 8)}`;
   const base = `http://127.0.0.1:${port}/`;
-  const urlFor = (user, name) => `${base}?user=${user}&name=${name}&instance=${instance}`;
+  const urlFor = (user, name, room = instance) => `${base}?user=${user}&name=${name}&instance=${room}`;
+  if (hostedMode) {
+    const response = await fetch(`${base}api/game-assets/manifest`);
+    if (!response.ok) throw new Error(`Hosted manifest unavailable: HTTP ${response.status}; merge/build the hosted implementation before acceptance`);
+    const manifest = await response.json();
+    state.hosted = { manifest, network: {}, cache: null, warm: null };
+    check('hosted manifest matches the private prepared pack',
+      JSON.stringify(manifest) === JSON.stringify(JSON.parse(readFileSync(path.join(gamePack, 'manifest.json'), 'utf8'))),
+      `${manifest.files?.length} files, ${manifest.totalBytes} bytes, version ${manifest.version}`);
+  }
 
   const hostBrowser = new Browser('host', chromePath);
   state.browsers.push(hostBrowser);
@@ -718,15 +949,29 @@ async function main() {
   const guest = await guestBrowser.connect();
   log(`two Chrome processes: ${hostBrowser.version} (pid ${hostBrowser.proc.pid}), ${guestBrowser.version} (pid ${guestBrowser.proc.pid})`);
 
-  // -- 1. Host selects Original The House of the Dead and supplies local game folder ----------
+  if (scenario === 'replaced-host') {
+    await checkReplacedHost({ host, guest, urlFor });
+    return;
+  }
+
+  // -- 1. Hosted Play or the explicitly separate local-folder diagnostic ---------------------
   await host.goto(urlFor('alice', 'Alice'));
-  await until(() => host.clickButton('Host: Original The House of the Dead'), 15000, 'Original HOD1 host button');
-  await until(() => host.setDirectoryInput(gameDir), 10000, 'folder input to receive local HOD1 directory');
-  log('host folder input populated; waiting for THOTD.EXE + GAMEBIOS.DLL verification and berrry-wine boot');
+  if (hostedMode) {
+    await until(() => host.clickButton('Play'), 15000, 'normal Play button');
+    await until(async () => (await ui(host)).role === 'Host · Player 1', 30000, 'host election before game load');
+    if (scenario === 'coop') await joinGuest(guest, urlFor('bob', 'Bob'));
+    log(`${scenario === 'coop' ? 'both clients' : 'host'} used normal Play; only elected host may download game files`);
+  } else {
+    await host.eval(`(() => { const details = document.querySelector('details'); if (details) details.open = true; })()`);
+    await until(async () => (await host.clickButton('Host: Original The House of the Dead')) ||
+      (await host.clickButton('Host from a local folder: Original The House of the Dead')), 15000, 'Original HOD1 local host button');
+    await until(() => host.setDirectoryInput(gameDir), 10000, 'folder input to receive local HOD1 directory');
+    log('diagnostic host folder input populated; waiting for genuine game verification and boot');
+  }
 
   await until(async () => (await ui(host)).role === 'Host · Player 1', 180000, 'host role badge');
-  await until(() => host.eval('window.__acc.watchRuntime()'), 30000, 'host runtime watcher');
-  await until(async () => num((await ui(host)).stats, /encode\s+\S+\s+(\d+) fps/) > 5, 30000, 'host encoder running above 5 fps');
+  await until(() => host.eval('window.__acc.watchRuntime()'), hostedMode ? 180000 : 30000, 'host runtime watcher');
+  await until(async () => num((await ui(host)).stats, /encode\s+\S+\s+(\d+) fps/) > 5, 60000, 'host encoder running above 5 fps');
 
   const hostUi0 = await ui(host);
   check(
@@ -735,6 +980,10 @@ async function main() {
       hostUi0.stats.includes('Original The House of the Dead (1998 PC) on berrry-wine'),
     `${hostUi0.role}; ${hostUi0.stats.split('\n')[0]}`,
   );
+  if (scenario === 'cache-corruption') {
+    await checkCacheCorruption({ host, urlFor });
+    return;
+  }
 
   // Wait for Title screen on Host's #viewport canvas (TITLE.PAL >= 90% coverage, >= 100 colors).
   let titleMatched = null;
@@ -764,9 +1013,7 @@ async function main() {
   await host.screenshot('01-host-title-screen.png');
 
   // -- 2. Guest joins without a runtime and receives decoded video + audio --------------------
-  await guest.goto(urlFor('bob', 'Bob'));
-  await until(() => guest.clickButton('Join without a runtime'), 15000, 'guest join button');
-  await until(async () => (await ui(guest)).role === 'Guest · Player 2', 15000, 'guest role badge');
+  if (!hostedMode) await joinGuest(guest, urlFor('bob', 'Bob'));
   await until(async () => (await sampleVideo(guest, 500, 100)).samples > 0, 15000, 'first decoded guest frame');
 
   const rosterText = (await ui(guest)).roster.join(' / ');
@@ -984,15 +1231,15 @@ async function main() {
     reconnectHostLive.WebSocket === 1 && reconnectGuestLive.WebSocket === 1 && reconnectGuestLive.VideoDecoder === 1 && reconnectGuestLive.AudioDecoder === 1,
     JSON.stringify({ host: reconnectHostLive, guest: reconnectGuestLive }));
 
+  state.gameplay = await host.eval('window.__acc.readGuestState()');
+  await host.screenshot('06-host-final-arcade.png');
+  await guest.screenshot('07-guest-final-arcade.png');
+  if (hostedMode) await checkHostedDelivery({ host, guest, urlFor });
   for (const p of [host, guest]) {
     check(`${p.label}: no uncaught page exceptions`, p.exceptions.length === 0, p.exceptions.slice(0, 3).join(' || '));
     const errs = p.console.filter((c) => c.type === 'error');
     check(`${p.label}: no console.error output`, errs.length === 0, errs.slice(0, 3).map((e) => e.text).join(' || '));
   }
-
-  state.gameplay = await host.eval('window.__acc.readGuestState()');
-  await host.screenshot('06-host-final-arcade.png');
-  await guest.screenshot('07-guest-final-arcade.png');
   rmSync(clientDist, { recursive: true, force: true });
 }
 
@@ -1016,6 +1263,9 @@ try {
     state.server.kill();
     await Promise.race([new Promise((r) => state.server.once('exit', r)), sleep(5000)]);
   }
+  if (state.clientDist && path.dirname(state.clientDist) === path.resolve(os.tmpdir()) && path.basename(state.clientDist).startsWith('hod1-client-orig-')) {
+    rmSync(state.clientDist, { recursive: true, force: true });
+  }
 }
 
 const serverLines = state.serverLog.split('\n').filter((l) => /warn|error|INSECURE|listening/i.test(l)).slice(0, 40);
@@ -1028,6 +1278,9 @@ const summary = {
   failed: failed.length,
   gameplay: state.gameplay,
   identity: state.identity,
+  mode: hostedMode ? 'hosted-play' : 'local-folder-diagnostic',
+  scenario,
+  hosted: state.hosted,
   source: {
     commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim(),
     status: execFileSync('git', ['status', '--short'], { cwd: repoRoot, encoding: 'utf8' }).trim(),
