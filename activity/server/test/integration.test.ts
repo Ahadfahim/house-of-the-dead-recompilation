@@ -205,21 +205,21 @@ describe('DEV mode end-to-end relay', () => {
     expect(server.hub.stats()).toEqual({ rooms: 0, clients: 0 });
   });
 
-  it('refuses dev identities that arrive through a proxy or tunnel to localhost', async () => {
+  it('refuses dev identities from proxies and non-local browser origins while allowing local frontends and CLI clients', async () => {
     const { default: WebSocket } = await import('ws');
     const attempt = (headers: Record<string, string>): Promise<{ status: number; body: string }> =>
-      new Promise((resolve, reject) => {
+      new Promise((resolve) => {
         const ws = new WebSocket(url('mallory'), { headers });
         ws.once('open', () => {
           ws.close();
-          reject(new Error(`upgrade unexpectedly succeeded with ${JSON.stringify(headers)}`));
         });
+        ws.once('close', () => resolve({ status: 101, body: '' }));
         ws.once('unexpected-response', (_req, res) => {
           let body = '';
           res.on('data', (chunk: Buffer) => (body += chunk.toString()));
           res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
         });
-        ws.once('error', () => undefined);
+        ws.once('error', () => resolve({ status: 0, body: 'connection_error' }));
       });
     const cases: Record<string, string>[] = [
       { 'X-Forwarded-For': '203.0.113.9' },
@@ -228,11 +228,21 @@ describe('DEV mode end-to-end relay', () => {
       { 'X-Real-IP': '203.0.113.9' },
       { Host: 'abc123.trycloudflare.com' },
       { Host: 'abc123.ngrok-free.app' },
+      { Origin: 'https://attacker.example' },
+      { Origin: 'http://localhost.attacker.example:5173' },
+      { Origin: 'null' },
+      { Origin: 'not-an-origin' },
+      { Origin: 'http://localhost:5173/path' },
     ];
     for (const headers of cases) {
       expect(await attempt(headers), JSON.stringify(headers)).toEqual({ status: 403, body: 'dev_mode_loopback_only' });
     }
-    expect(server.hub.stats().clients).toBe(0);
+    // Browsers commonly serve the local client from a different development port than the WS server.
+    for (const origin of ['http://localhost:5173', 'http://127.0.0.1:3000', 'http://[::1]:5173']) {
+      expect(await attempt({ Origin: origin }), origin).toEqual({ status: 101, body: '' });
+    }
+    // Existing automated/native CLI clients have no Origin header and still use direct loopback dev mode.
+    expect(await attempt({})).toEqual({ status: 101, body: '' });
   });
 
   it('keeps the guest in slot 2 when the guest reconnects, and the host seat when the host reconnects', async () => {

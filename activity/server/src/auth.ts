@@ -30,13 +30,31 @@ function hostHeaderName(host: string | undefined): string {
 
 /**
  * Dev identities are only honoured for a direct local connection: loopback peer,
- * no proxy/tunnel headers and a loopback Host. A tunnel to localhost looks like a
- * loopback peer, so the peer address alone is not enough.
+ * no proxy/tunnel headers, loopback Host, and (for browser clients) a loopback
+ * Origin. A tunnel to localhost or a hostile web page connecting to localhost
+ * must not gain a mock identity.
  */
 export function isDirectLocalRequest(req: IncomingMessage): boolean {
   if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
   if (PROXY_HEADERS.some((name) => req.headers[name] !== undefined)) return false;
-  return isLoopbackHost(hostHeaderName(req.headers.host));
+  if (!isLoopbackHost(hostHeaderName(req.headers.host))) return false;
+
+  const origin = req.headers.origin;
+  // Native/CLI clients do not send Origin. Their local-only access remains available.
+  if (origin === undefined) return true;
+  if (typeof origin !== 'string') return false;
+
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.origin === origin &&
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      isLoopbackHost(parsed.hostname)
+    );
+  } catch {
+    // Includes the browser's opaque "null" origin and malformed Origin values.
+    return false;
+  }
 }
 
 function cleanName(value: string | null, fallback: string): string {
