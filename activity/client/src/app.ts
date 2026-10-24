@@ -22,6 +22,7 @@ import { Connection, type ConnState } from './net/connection';
 import { createSession, NotInDiscordError, type DiscordParticipant, type SessionProvider } from './net/session';
 import { CompositeSurface, LocalCrosshair } from './overlay/local';
 import { SlotOverlay } from './overlay/crosshair';
+import { HostedAssetsError, HostedGameLoader, type DownloadProgress } from './hosted';
 import { runtimeOptions, type RuntimeOption } from './runtime/registry';
 import { emptyFileList, pickGameFolder } from './runtime/source';
 import type { RuntimeAdapter } from './runtime/types';
@@ -29,10 +30,14 @@ import { Ui } from './ui';
 
 type Hello = { hasRuntime: boolean; runtimeLabel?: string };
 
+const MB = 1024 * 1024;
+
 /**
  * Ties everything together.
- *  - Host (the first participant that brings a runtime): runs the game, captures its canvas
- *    (with per-slot crosshairs), encodes and sends A/V; applies guest input to slot 2.
+ *  - Host (elected by the server: the earliest-joined participant able to host): runs the game,
+ *    captures its canvas (with per-slot crosshairs), encodes and sends A/V; applies guest input
+ *    to slot 2. With hosted game data ("Play") a participant only declares that it CAN host; the
+ *    game data is downloaded and the runtime started only after the server elects it host.
  *  - Guest (slot 2): decodes the stream, draws its own crosshair locally, sends input.
  *  - Spectators: decode and watch.
  */
@@ -43,6 +48,12 @@ export class App {
   private audioContext: AudioContext | null = null;
   private runtime: RuntimeAdapter | null = null;
   private hello: Hello = { hasRuntime: false };
+  /** Set by "Play": game data comes from the server and is fetched only if this client is elected host. */
+  private hosted: { loader: HostedGameLoader; option: RuntimeOption } | null = null;
+  private downloadAbort: AbortController | null = null;
+  private hostFailure: string | null = null;
+  private progressView: { card: HTMLElement; bar: HTMLProgressElement; text: HTMLElement; file: HTMLElement } | null = null;
+  private lastProgressPaint = 0;
   private streamer: HostStreamer | null = null;
   private composite: CompositeSurface | null = null;
   private viewer: GuestViewer | null = null;
@@ -120,28 +131,56 @@ export class App {
       }
       const intro = document.createElement('p');
       intro.textContent =
-        'One player hosts: the game runs in the host’s browser from their own local files and is streamed to the others. ' +
+        'Click Play to join the room. The first player in the room hosts: only their browser downloads the game data ' +
+        'from this server (once, then cached) and runs the game, streaming it to everyone else. ' +
         'The host plays Player 1, the first guest Player 2, everyone else watches.';
       card.append(intro);
       const actions = document.createElement('div');
       actions.className = 'actions';
-      for (const option of runtimeOptions()) actions.append(this.optionButton(option));
+      actions.append(this.playButton());
       const join = document.createElement('button');
       join.className = 'secondary';
-      join.textContent = 'Join without a runtime';
+      join.textContent = 'Join as viewer only';
       const small = document.createElement('small');
-      small.textContent = 'Play as Player 2 if the host has a free slot, otherwise watch.';
+      small.textContent = 'Never hosts and downloads nothing. Player 2 if the host has a free slot, otherwise watch.';
       join.append(small);
       join.addEventListener('click', () => void this.begin(null));
       actions.append(join);
       card.append(actions);
+
+      const dev = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = 'Development options';
+      dev.append(summary);
+      const devActions = document.createElement('div');
+      devActions.className = 'actions';
+      for (const option of runtimeOptions()) devActions.append(this.optionButton(option));
+      dev.append(devActions);
+      card.append(dev);
     });
+  }
+
+  private playButton(): HTMLButtonElement {
+    const original = runtimeOptions().find((o) => o.id === 'original');
+    const button = document.createElement('button');
+    button.className = 'primary';
+    button.textContent = 'Play';
+    const small = document.createElement('small');
+    const available = original?.available === true;
+    small.textContent = available
+      ? 'Joins or creates the room and starts automatically. No folder to pick.'
+      : (original?.unavailableReason ?? 'The game runtime is unavailable.');
+    button.append(small);
+    button.disabled = !available;
+    button.addEventListener('click', () => void this.beginHosted(original!));
+    return button;
   }
 
   private optionButton(option: RuntimeOption): HTMLButtonElement {
     const button = document.createElement('button');
-    button.className = option.isFixture ? 'secondary' : 'primary';
-    button.textContent = option.available ? `Host: ${option.label}` : `Host: ${option.label} (unavailable)`;
+    button.className = 'secondary';
+    const prefix = option.needsFolder ? 'Host from a local folder' : 'Host';
+    button.textContent = option.available ? `${prefix}: ${option.label}` : `${prefix}: ${option.label} (unavailable)`;
     const small = document.createElement('small');
     small.textContent = option.available ? option.description : (option.unavailableReason ?? 'unavailable');
     button.append(small);
@@ -160,10 +199,7 @@ export class App {
         source = await pickGameFolder();
         if (source === null) return;
       }
-      const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-      this.audioContext = ctx;
-      void ctx.resume().catch(() => undefined);
-      ctx.addEventListener('statechange', () => this.updateAudioHint());
+      const ctx = this.openAudio();
       if (option !== null) {
         this.ui.showMessage('Loading', [`Loading ${option.label}…`]);
         runtime = option.create();
@@ -172,25 +208,80 @@ export class App {
       }
     } catch (error) {
       runtime?.dispose();
-      void this.audioContext?.close().catch(() => undefined);
-      this.audioContext = null;
+      this.closeAudio();
       this.showChooser(`Could not start: ${(error as Error).message}`);
       return;
     }
     this.runtime = runtime;
     this.hello = hello;
+    this.startSession();
+  }
+
+  /**
+   * "Play": join the room declaring only that this client CAN host. Nothing is downloaded and no
+   * game runs until the server elects this client host (see applyRole), so a room full of players
+   * who all click Play still has exactly one host and one download.
+   */
+  private async beginHosted(option: RuntimeOption): Promise<void> {
+    // The AudioContext must be created inside the click gesture, before any await.
+    this.openAudio();
+    const loader = new HostedGameLoader();
+    this.ui.showMessage('Checking game data', ['Contacting the game server…']);
+    try {
+      await loader.prepare();
+    } catch (error) {
+      this.closeAudio();
+      this.showChooser(hostedErrorText(error));
+      return;
+    }
+    this.hosted = { loader, option };
+    this.hello = { hasRuntime: true, runtimeLabel: option.label };
+    this.startSession();
+  }
+
+  private openAudio(): AudioContext {
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    this.audioContext = ctx;
+    void ctx.resume().catch(() => undefined);
+    ctx.addEventListener('statechange', () => this.updateAudioHint());
+    return ctx;
+  }
+
+  private closeAudio(): void {
+    void this.audioContext?.close().catch(() => undefined);
+    this.audioContext = null;
+  }
+
+  private startSession(): void {
     this.armAudioGesture();
     this.input.attach();
     this.local.observe();
     this.ui.showMessage('Connecting', ['Joining the room…']);
-    this.conn = new Connection({
+    this.connect();
+    this.statsTimer = setInterval(() => this.renderStats(), 500);
+  }
+
+  /**
+   * (Re)open the room connection with the current hello. Events from a replaced connection are
+   * ignored. The server treats the new connection as the same participant and re-elects the host
+   * from the hello it now carries.
+   */
+  private connect(): void {
+    const previous = this.conn;
+    this.conn = null;
+    previous?.close();
+    const conn: Connection = new Connection({
       getUrl: () => this.session!.getWsUrl(),
       hello: () => this.hello,
-      onMessage: (m) => this.onMessage(m),
-      onState: (s, d) => this.onConnState(s, d),
+      onMessage: (m) => {
+        if (this.conn === conn) this.onMessage(m);
+      },
+      onState: (s, d) => {
+        if (this.conn === conn) this.onConnState(s, d);
+      },
     });
-    this.conn.start();
-    this.statsTimer = setInterval(() => this.renderStats(), 500);
+    this.conn = conn;
+    conn.start();
   }
 
   // ---- connection -----------------------------------------------------------------------
@@ -304,8 +395,9 @@ export class App {
     this.ui.setRole(role.role, role.slot);
     this.ui.log('info', `role: ${role.role}, slot ${role.slot}`);
     if (role.role === 'host') {
+      if (this.runtime === null && this.hosted !== null) await this.loadHostedRuntime(this.hosted);
       if (this.runtime === null) {
-        this.ui.log('error', 'elected host but no runtime is loaded');
+        if (this.hosted !== null || this.hostFailure === null) this.ui.log('error', 'elected host but no runtime is loaded');
       } else if (!this.hosting) {
         await this.startHosting(this.runtime);
       }
@@ -428,7 +520,105 @@ export class App {
   }
 
   private showWaiting(text: string): void {
-    this.ui.showMessage('Waiting', [text]);
+    const failure = this.hostFailure;
+    if (failure === null) {
+      this.ui.showMessage('Waiting', [text]);
+      return;
+    }
+    this.ui.showCard((card) => {
+      const h = document.createElement('h1');
+      h.textContent = 'Waiting';
+      const p = document.createElement('p');
+      p.textContent = text;
+      const warn = document.createElement('p');
+      warn.className = 'warnline';
+      warn.textContent = `This browser could not load the game: ${failure}`;
+      const retry = document.createElement('button');
+      retry.className = 'secondary';
+      retry.textContent = 'Try hosting again';
+      retry.addEventListener('click', () => this.retryHosting());
+      card.append(h, p, warn, retry);
+    });
+  }
+
+  // ---- hosted game data -----------------------------------------------------------------
+
+  /** Download (or restore from cache) the game data and load it into a fresh runtime. Only the elected host gets here. */
+  private async loadHostedRuntime(hosted: { loader: HostedGameLoader; option: RuntimeOption }): Promise<void> {
+    const ctx = this.audioContext;
+    if (ctx === null || this.disposed) return;
+    const abort = new AbortController();
+    this.downloadAbort = abort;
+    this.progressView = null;
+    let runtime: RuntimeAdapter | null = null;
+    try {
+      this.ui.showMessage('Preparing the game', ['You are the host. Getting the game data…']);
+      this.ui.log('info', 'elected host: loading hosted game data');
+      const { source, stats } = await hosted.loader.load((p) => this.showDownloadProgress(p), abort.signal);
+      this.ui.log(
+        'info',
+        `game data ready: ${Math.round(stats.downloadedBytes / MB)} MB downloaded, ${Math.round(stats.cachedBytes / MB)} MB from the browser cache`,
+      );
+      if (stats.cacheNote !== null) this.ui.log('warn', `game data not cached: ${stats.cacheNote}`);
+      this.ui.showMessage('Loading', [`Loading ${hosted.option.label}…`]);
+      runtime = hosted.option.create();
+      await runtime.load(source, { audioContext: ctx });
+      if (this.disposed) {
+        runtime.dispose();
+        return;
+      }
+      this.runtime = runtime;
+      this.hostFailure = null;
+    } catch (error) {
+      runtime?.dispose();
+      if (this.disposed || (error instanceof HostedAssetsError && error.code === 'aborted')) return;
+      this.hostFailure = hostedErrorText(error);
+      this.ui.log('error', `hosted game load failed: ${this.hostFailure}`);
+      // Give up the host role: the server elects the next participant that can host.
+      this.hosted = null;
+      this.hello = { hasRuntime: false };
+      this.ui.showMessage('Could not load the game', [this.hostFailure, 'Another player will be asked to host.'], 'warn');
+      this.connect();
+    } finally {
+      if (this.downloadAbort === abort) this.downloadAbort = null;
+      this.progressView = null;
+    }
+  }
+
+  private retryHosting(): void {
+    const original = runtimeOptions().find((o) => o.id === 'original');
+    if (original === undefined || !original.available) return;
+    this.hostFailure = null;
+    this.hosted = { loader: new HostedGameLoader(), option: original };
+    this.hello = { hasRuntime: true, runtimeLabel: original.label };
+    this.ui.showMessage('Connecting', ['Rejoining the room…']);
+    this.connect();
+  }
+
+  private showDownloadProgress(p: DownloadProgress): void {
+    const nowMs = performance.now();
+    const finished = p.filesDone === p.filesTotal;
+    if (!finished && nowMs - this.lastProgressPaint < 100) return;
+    this.lastProgressPaint = nowMs;
+    if (this.progressView === null || !this.progressView.card.isConnected) {
+      this.ui.showCard((card) => {
+        const h = document.createElement('h1');
+        h.textContent = 'Getting the game ready';
+        const text = document.createElement('p');
+        const bar = document.createElement('progress');
+        bar.max = 1;
+        const file = document.createElement('small');
+        card.append(h, text, bar, file);
+        this.progressView = { card, bar, text, file };
+      });
+    }
+    const view = this.progressView!;
+    const fromCache = p.cachedBytes > 0 && p.cachedBytes >= p.bytesTotal;
+    view.bar.value = p.bytesTotal > 0 ? Math.min(1, p.bytesDone / p.bytesTotal) : 0;
+    view.text.textContent =
+      `${fromCache ? 'Loading game data from this browser’s cache' : 'Downloading game data (first launch only)'}: ` +
+      `${Math.round(p.bytesDone / MB)} of ${Math.round(p.bytesTotal / MB)} MB, ${p.filesDone} of ${p.filesTotal} files`;
+    view.file.textContent = p.currentFile ?? '';
   }
 
   // ---- input ----------------------------------------------------------------------------
@@ -519,6 +709,7 @@ export class App {
     if (this.disposed) return;
     this.disposed = true;
     if (this.statsTimer !== null) clearInterval(this.statsTimer);
+    this.downloadAbort?.abort();
     this.input.detach();
     this.conn?.close();
     this.streamer?.stop();
@@ -530,4 +721,14 @@ export class App {
     this.session?.dispose();
     void this.audioContext?.close().catch(() => undefined);
   }
+}
+
+function hostedErrorText(error: unknown): string {
+  if (error instanceof HostedAssetsError) {
+    if (error.code === 'not-configured') {
+      return 'This server has no hosted game data. The administrator must configure it, or use the development options.';
+    }
+    return error.message;
+  }
+  return (error as Error).message;
 }

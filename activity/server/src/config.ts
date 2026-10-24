@@ -26,6 +26,11 @@ export interface ServerConfig {
   staticDir: string | null;
   /** Directory containing staged `berrry/` and `hod1/` runtime bundles (`<repoRoot>/runtime/dist` by default). */
   runtimeDistDir: string | null;
+  /**
+   * Administrator-generated hosted game pack (see scripts/prepare-game-assets.mjs). Null disables
+   * the /api/game-assets routes. Must live outside the source tree; never served as a directory.
+   */
+  gamePackDir: string | null;
   discordApiBase: string;
   backpressure: BackpressureConfig;
   media: MediaLimits;
@@ -125,6 +130,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const staticEnv = env.HOD1_STATIC_DIR?.trim();
   const runtimeDistEnv = env.HOD1_RUNTIME_DIST?.trim();
+  const gamePackEnv = env.HOD1_GAME_PACK_DIR?.trim();
   const dropThreshold = intFrom(env.HOD1_BACKPRESSURE_BYTES, 128 * 1024, 'HOD1_BACKPRESSURE_BYTES', 1024);
 
   return {
@@ -145,6 +151,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       runtimeDistEnv === undefined || runtimeDistEnv === ''
         ? defaultRuntimeDistDir()
         : path.resolve(runtimeDistEnv),
+    gamePackDir: gamePackEnv === undefined || gamePackEnv === '' ? null : path.resolve(gamePackEnv),
     discordApiBase: DEFAULT_DISCORD_API,
     backpressure: {
       dropThresholdBytes: dropThreshold,

@@ -16,7 +16,7 @@ The toolkit includes ILSpy, AssetRipper, Ghidra with Java 25, x64dbg and dnSpyEx
 
 ## Discord Activity
 
-[`activity/`](activity/README.md) is an engine-independent Discord Activity shell for two-player co-op: one host runs the game runtime in their own browser from their own local files and streams encoded video and audio to guests, who send input back. It ships only a labeled `TEST FIXTURE - not the game` runtime, an adapter interface for the real original-HOD1 runtime, the room server, and tests. See [activity/README.md](activity/README.md) for setup, environment variables, Developer Portal URL mappings and the local two-tab dev flow.
+[`activity/`](activity/README.md) is an engine-independent Discord Activity shell for two-player co-op: one elected host runs the game runtime in their own browser from administrator-hosted game data (downloaded and cached automatically, no folder picker) and streams encoded video and audio to guests, who send input back. It ships only a labeled `TEST FIXTURE - not the game` runtime, an adapter interface for the real original-HOD1 runtime, the room server, and tests. See [activity/README.md](activity/README.md) for setup, environment variables, Developer Portal URL mappings and the local two-tab dev flow.
 
 ## Development
 
