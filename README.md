@@ -14,6 +14,10 @@ Public reference sources, game inputs and portable analysis tools are stored out
 
 The toolkit includes ILSpy, AssetRipper, Ghidra with Java 25, x64dbg and dnSpyEx, plus a staged BepInEx package. Pinned setup scripts keep third-party binaries outside this repository.
 
+## Discord Activity
+
+[`activity/`](activity/README.md) is an engine-independent Discord Activity shell for two-player co-op: one host runs the game runtime in their own browser from their own local files and streams encoded video and audio to guests, who send input back. It ships only a labeled `TEST FIXTURE - not the game` runtime, an adapter interface for the real original-HOD1 runtime, the room server, and tests. See [activity/README.md](activity/README.md) for setup, environment variables, Developer Portal URL mappings and the local two-tab dev flow.
+
 ## Development
 
 Follow [AGENTS.md](AGENTS.md) for source checks and GitHub synchronization. The user's personal orchestration system and task history are maintained outside this source repository; the model entry files identify the external location.
