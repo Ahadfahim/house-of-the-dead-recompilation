@@ -1,6 +1,7 @@
 import type { RawData, WebSocket } from 'ws';
 import {
   CloseCode,
+  HEADER_SIZE,
   MessageType,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -18,6 +19,7 @@ import {
   type Message,
   type RolePayload,
 } from '@hod1/shared';
+import type { MediaLimits } from './config';
 import { decideRelay, newMediaState, type BackpressureConfig, type ClientMediaState, type MediaKind } from './backpressure';
 import type { Logger } from './logger';
 import { Room, RoomFullError, RoomManager, type Member } from './room';
@@ -31,6 +33,7 @@ export interface ClientIdentity {
 
 export interface HubOptions {
   backpressure: BackpressureConfig;
+  media: MediaLimits;
   maxRooms: number;
   maxRoomMembers: number;
   heartbeatIntervalMs: number;
@@ -41,6 +44,25 @@ export interface HubOptions {
 
 /** Non-host clients only ever send hello, input, ping and keyframe requests: all tiny. */
 const MAX_NON_HOST_FRAME_BYTES = 4096;
+
+/** Largest WebSocket message the host may send: the biggest payload cap plus the frame header. */
+export function maxHostFrameBytes(media: MediaLimits): number {
+  return Math.max(media.maxVideoChunkBytes, media.maxAudioChunkBytes, media.maxConfigBytes) + HEADER_SIZE;
+}
+
+/**
+ * Sets the largest message `ws` will accept from one socket. The `maxPayload` server option is
+ * fixed per server and ws has no public per-socket setter, but its Receiver compares the declared
+ * length with `_maxPayload` as soon as each frame header arrives, before any payload is buffered.
+ * If a future ws version drops that field this does nothing and the size checks in `onMessage`,
+ * which run after the whole frame has been received, remain the fallback.
+ */
+function setSocketMaxPayload(ws: WebSocket, bytes: number): void {
+  const receiver = (ws as unknown as { _receiver?: { _maxPayload?: unknown } })._receiver;
+  if (receiver !== undefined && receiver !== null && typeof receiver._maxPayload === 'number') {
+    receiver._maxPayload = bytes;
+  }
+}
 /** Minimum spacing between keyframe requests forwarded to one host. */
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 100;
 const WS_OPEN = 1;
@@ -58,12 +80,12 @@ class TokenBucket {
     this.last = now;
   }
 
-  take(now: number): boolean {
+  take(now: number, cost = 1): boolean {
     const elapsed = Math.max(0, now - this.last);
     this.last = now;
     this.tokens = Math.min(this.capacity, this.tokens + (elapsed / 1000) * this.refillPerSecond);
-    if (this.tokens < 1) return false;
-    this.tokens -= 1;
+    if (this.tokens < cost) return false;
+    this.tokens -= cost;
     return true;
   }
 }
@@ -80,6 +102,9 @@ interface Client {
   lastRoleKey: string;
   bucket: TokenBucket;
   notHostWarned: boolean;
+  mediaWarned: boolean;
+  /** Host-media byte budget; only consulted while this client is the host. */
+  mediaBucket: TokenBucket;
 }
 
 interface LiveRoom {
@@ -114,11 +139,13 @@ export class RoomHub {
   private readonly lives = new Map<string, LiveRoom>();
   private readonly clients = new Set<Client>();
   private readonly now: () => number;
+  private readonly hostFrameLimit: number;
   private heartbeat: NodeJS.Timeout | null = null;
 
   constructor(private readonly opts: HubOptions) {
     this.rooms = new RoomManager(opts.maxRooms, opts.maxRoomMembers);
     this.now = opts.now ?? Date.now;
+    this.hostFrameLimit = maxHostFrameBytes(opts.media);
   }
 
   start(): void {
@@ -159,8 +186,12 @@ export class RoomHub {
       lastRoleKey: '',
       bucket: new TokenBucket(120, 240, this.now()),
       notHostWarned: false,
+      mediaWarned: false,
+      mediaBucket: new TokenBucket(this.opts.media.hostBurstBytes, this.opts.media.hostBytesPerSecond, this.now()),
     };
     this.clients.add(client);
+    // Until hello succeeds, and for every non-host afterwards, ws refuses large frames as their header arrives.
+    this.applyFrameLimit(client);
     client.helloTimer = setTimeout(() => {
       this.fail(client, CloseCode.HelloTimeout, 'hello_timeout', 'No hello received');
     }, this.opts.helloTimeoutMs);
@@ -181,6 +212,11 @@ export class RoomHub {
       this.opts.logger.warn(`socket error for user ${identity.userId}: ${error.message}`);
     });
     ws.on('close', () => this.onClose(client));
+  }
+
+  /** Per-socket early size limit: only the current host may send media-sized frames. */
+  private applyFrameLimit(client: Client): void {
+    setSocketMaxPayload(client.ws, client.member?.role === 'host' ? this.hostFrameLimit : MAX_NON_HOST_FRAME_BYTES);
   }
 
   // ---- inbound -----------------------------------------------------------
@@ -354,6 +390,7 @@ export class RoomHub {
     for (const c of live.clients.values()) {
       const member = c.member;
       if (member === null) continue;
+      this.applyFrameLimit(c); // the host seat may have moved
       const role: RolePayload = {
         role: member.role,
         slot: member.slot,
@@ -401,6 +438,24 @@ export class RoomHub {
 
   private relayHostMedia(live: LiveRoom, host: Client, frame: Buffer, message: Message): void {
     const now = this.now();
+    const limits = this.opts.media;
+    const payloadBytes = message.payload.byteLength;
+    const maxBytes =
+      message.type === MessageType.VideoChunk
+        ? limits.maxVideoChunkBytes
+        : message.type === MessageType.AudioChunk
+          ? limits.maxAudioChunkBytes
+          : limits.maxConfigBytes;
+    if (payloadBytes > maxBytes) {
+      this.rejectHostMedia(host, 'media_too_large', `Payload of ${payloadBytes} bytes exceeds the ${maxBytes} byte limit for this message type`);
+      return;
+    }
+    if (!host.mediaBucket.take(now, frame.byteLength)) {
+      // Dropping video makes every later delta undecodable for viewers: have them wait for a keyframe.
+      if (message.type === MessageType.VideoChunk) for (const c of live.clients.values()) c.media.needsKeyframe = true;
+      this.rejectHostMedia(host, 'media_rate_limited', 'Host media exceeds the accepted byte rate');
+      return;
+    }
     let kind: MediaKind;
     switch (message.type) {
       case MessageType.VideoConfig: {
@@ -436,6 +491,12 @@ export class RoomHub {
       if (decision.requestKeyframe) wantKeyframe = true;
     }
     if (wantKeyframe) this.requestKeyframe(live);
+  }
+
+  private rejectHostMedia(host: Client, code: string, message: string): void {
+    if (host.mediaWarned) return;
+    host.mediaWarned = true;
+    this.sendError(host, code, message);
   }
 
   private validConfig(host: Client, message: Message, guard: (v: unknown) => boolean): boolean {

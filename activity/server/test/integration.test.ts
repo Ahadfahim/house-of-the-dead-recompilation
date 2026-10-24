@@ -1,3 +1,4 @@
+import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CloseCode,
@@ -202,6 +203,132 @@ describe('DEV mode end-to-end relay', () => {
     second.close();
     await first.waitUntil(() => server.hub.stats().rooms === 0, 3000, 'room cleanup');
     expect(server.hub.stats()).toEqual({ rooms: 0, clients: 0 });
+  });
+
+  it('refuses dev identities from proxies and non-local browser origins while allowing local frontends and CLI clients', async () => {
+    const { default: WebSocket } = await import('ws');
+    const attempt = (headers: Record<string, string>): Promise<{ status: number; body: string }> =>
+      new Promise((resolve) => {
+        const ws = new WebSocket(url('mallory'), { headers });
+        ws.once('open', () => {
+          ws.close();
+        });
+        ws.once('close', () => resolve({ status: 101, body: '' }));
+        ws.once('unexpected-response', (_req, res) => {
+          let body = '';
+          res.on('data', (chunk: Buffer) => (body += chunk.toString()));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        ws.once('error', () => resolve({ status: 0, body: 'connection_error' }));
+      });
+    const cases: Record<string, string>[] = [
+      { 'X-Forwarded-For': '203.0.113.9' },
+      { Forwarded: 'for=203.0.113.9;proto=https' },
+      { 'CF-Connecting-IP': '203.0.113.9' },
+      { 'X-Real-IP': '203.0.113.9' },
+      { Host: 'abc123.trycloudflare.com' },
+      { Host: 'abc123.ngrok-free.app' },
+      { Origin: 'https://attacker.example' },
+      { Origin: 'http://localhost.attacker.example:5173' },
+      { Origin: 'null' },
+      { Origin: 'not-an-origin' },
+      { Origin: 'http://localhost:5173/path' },
+    ];
+    for (const headers of cases) {
+      expect(await attempt(headers), JSON.stringify(headers)).toEqual({ status: 403, body: 'dev_mode_loopback_only' });
+    }
+    // Browsers commonly serve the local client from a different development port than the WS server.
+    for (const origin of ['http://localhost:5173', 'http://127.0.0.1:3000', 'http://[::1]:5173']) {
+      expect(await attempt({ Origin: origin }), origin).toEqual({ status: 101, body: '' });
+    }
+    // Existing automated/native CLI clients have no Origin header and still use direct loopback dev mode.
+    expect(await attempt({})).toEqual({ status: 101, body: '' });
+  });
+
+  it('keeps the guest in slot 2 when the guest reconnects, and the host seat when the host reconnects', async () => {
+    const host = await join('host', true);
+    const guest = await join('guest', false);
+    const spectator = await join('spec', false);
+    expect(role(guest)).toMatchObject({ role: 'guest', slot: 2 });
+
+    const guestAgain = await join('guest', false);
+    expect((await guest.waitForClose()).code).toBe(CloseCode.Replaced);
+    expect(role(guestAgain)).toMatchObject({ role: 'guest', slot: 2 });
+    await spectator.waitUntil(() => lastRoster(spectator).members.some((m) => m.userId === 'guest' && m.slot === 2), 3000, 'guest roster');
+    expect(lastRoster(spectator).members.find((m) => m.userId === 'spec')).toMatchObject({ role: 'spectator', slot: 0 });
+    expect(spectator.ofType(MessageType.Role)).toHaveLength(1); // the spectator was never promoted
+
+    const hostAgain = await join('host', true);
+    expect((await host.waitForClose()).code).toBe(CloseCode.Replaced);
+    expect(role(hostAgain)).toMatchObject({ role: 'host', slot: 1, hostUserId: 'host' });
+    await guestAgain.waitUntil(() => lastRoster(guestAgain).hostUserId === 'host', 3000, 'roster after host reconnect');
+    expect(guestAgain.ofType(MessageType.Role)).toHaveLength(1); // role unchanged for the guest
+  });
+
+  /**
+   * Writes only the header of a masked binary frame that declares `declaredBytes` of payload, then stops.
+   * A server that enforces its size limit per frame header closes at once; one that only checks the
+   * assembled message would sit waiting for a payload that never comes.
+   */
+  function sendOversizedHeader(client: TestClient, declaredBytes: number): void {
+    const header = Buffer.alloc(2 + 8 + 4);
+    header[0] = 0x82; // FIN, binary
+    header[1] = 0x80 | 127; // masked, 64-bit length follows
+    header.writeBigUInt64BE(BigInt(declaredBytes), 2);
+    (client.ws as unknown as { _socket: Duplex })._socket.write(header);
+  }
+
+  it('closes a socket that declares a large frame before hello, without waiting for the payload', async () => {
+    const early = await TestClient.connect(url('early'));
+    clients.push(early);
+    sendOversizedHeader(early, 64 * 1024);
+    expect((await early.waitForClose()).code).toBe(1009);
+    expect(server.hub.stats().clients).toBe(0);
+  });
+
+  it('closes a guest or spectator that declares a media-sized frame, but lets the host send one', async () => {
+    const host = await join('host', true);
+    const guest = await join('guest', false);
+    const spectator = await join('spectator', false);
+
+    sendOversizedHeader(guest, 64 * 1024);
+    expect((await guest.waitForClose()).code).toBe(1009);
+    sendOversizedHeader(spectator, 5 * 1024 * 1024);
+    expect((await spectator.waitForClose()).code).toBe(1009);
+
+    // The host's limit is the media cap, so a large keyframe goes through to the remaining viewer.
+    const viewer = await join('viewer', false);
+    const keyframe = videoChunk(1, true, 600 * 1024);
+    host.send(keyframe);
+    const relayed = await viewer.waitForType(MessageType.VideoChunk);
+    expect(relayed.frame.byteLength).toBe(keyframe.byteLength);
+    expect(host.closeInfo).toBeNull();
+  });
+
+  it('moves the larger limit with the host seat when the host leaves', async () => {
+    const first = await join('first', true);
+    const second = await join('second', true); // spectator with a runtime, next in line
+    first.close();
+    await first.waitForClose();
+    await second.waitUntil(() => second.ofType(MessageType.Role).length >= 2, 3000, 'promotion');
+    expect(role(second, 2)).toMatchObject({ role: 'host' });
+    const viewer = await join('viewer', false);
+    second.send(videoChunk(1, true, 600 * 1024));
+    await viewer.waitForType(MessageType.VideoChunk);
+    expect(second.closeInfo).toBeNull();
+    // A demoted-by-reconnect or ordinary guest never gets that limit: a plain viewer is still capped.
+    sendOversizedHeader(viewer, 64 * 1024);
+    expect((await viewer.waitForClose()).code).toBe(1009);
+  });
+
+  it('disconnects a host whose keyframe exceeds the cap, and never disconnects the viewers', async () => {
+    const host = await join('host', true);
+    const guest = await join('guest', false);
+    host.send(videoChunk(1, true, 5 * 1024 * 1024));
+    expect((await host.waitForClose()).code).toBe(1009);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(guest.closeInfo).toBeNull();
+    expect(guest.ofType(MessageType.VideoChunk)).toHaveLength(0);
   });
 
   it('rejects malformed frames, bad hellos, and unknown dev identities', async () => {

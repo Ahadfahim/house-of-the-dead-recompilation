@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { isLoopbackAddress, type ServerConfig } from './config';
+import { isLoopbackAddress, isLoopbackHost, type ServerConfig } from './config';
 import { INSTANCE_ID_PATTERN } from './discord';
 import type { ClientIdentity } from './hub';
 import type { Logger } from './logger';
@@ -18,6 +18,45 @@ export interface AuthContext {
   logger: Logger;
 }
 
+/** Headers a reverse proxy or tunnel (cloudflared, ngrok, Discord proxy) adds to relayed requests. */
+const PROXY_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'forwarded', 'via', 'cf-connecting-ip', 'cf-ray', 'true-client-ip'];
+
+function hostHeaderName(host: string | undefined): string {
+  if (host === undefined) return '';
+  // "[::1]:8787" -> "::1", "localhost:8787" -> "localhost"
+  const bracket = /^\[([^\]]*)\]/.exec(host);
+  return bracket !== null ? bracket[1]! : host.replace(/:\d*$/, '');
+}
+
+/**
+ * Dev identities are only honoured for a direct local connection: loopback peer,
+ * no proxy/tunnel headers, loopback Host, and (for browser clients) a loopback
+ * Origin. A tunnel to localhost or a hostile web page connecting to localhost
+ * must not gain a mock identity.
+ */
+export function isDirectLocalRequest(req: IncomingMessage): boolean {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
+  if (PROXY_HEADERS.some((name) => req.headers[name] !== undefined)) return false;
+  if (!isLoopbackHost(hostHeaderName(req.headers.host))) return false;
+
+  const origin = req.headers.origin;
+  // Native/CLI clients do not send Origin. Their local-only access remains available.
+  if (origin === undefined) return true;
+  if (typeof origin !== 'string') return false;
+
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.origin === origin &&
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      isLoopbackHost(parsed.hostname)
+    );
+  } catch {
+    // Includes the browser's opaque "null" origin and malformed Origin values.
+    return false;
+  }
+}
+
 function cleanName(value: string | null, fallback: string): string {
   // eslint-disable-next-line no-control-regex
   const cleaned = (value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64);
@@ -29,9 +68,9 @@ function cleanName(value: string | null, fallback: string): string {
  *
  *  - Normal mode: `?ticket=` must be a valid, unexpired, unused HMAC ticket
  *    issued by POST /api/session for this application.
- *  - DEV mode (HOD1_DEV=1, loopback only): `?devUser=&devName=&instanceId=`
- *    supplies a mock identity and NO Discord check happens. This is insecure
- *    and logged on every use.
+ *  - DEV mode (HOD1_DEV=1, direct loopback only; proxied/tunnelled requests are
+ *    refused): `?devUser=&devName=&instanceId=` supplies a mock identity and NO
+ *    Discord check happens. This is insecure and logged on every use.
  */
 export function authenticateUpgrade(req: IncomingMessage, url: URL, ctx: AuthContext): UpgradeAuth {
   const { config, now, replay, logger } = ctx;
@@ -65,7 +104,7 @@ export function authenticateUpgrade(req: IncomingMessage, url: URL, ctx: AuthCon
   if (config.dev) {
     const devUser = url.searchParams.get('devUser');
     if (devUser !== null) {
-      if (!isLoopbackAddress(req.socket.remoteAddress)) return { ok: false, status: 403, code: 'dev_mode_loopback_only' };
+      if (!isDirectLocalRequest(req)) return { ok: false, status: 403, code: 'dev_mode_loopback_only' };
       const instanceId = url.searchParams.get('instanceId') ?? 'dev-instance';
       if (!DEV_USER_PATTERN.test(devUser) || !INSTANCE_ID_PATTERN.test(instanceId)) {
         return { ok: false, status: 400, code: 'bad_dev_identity' };

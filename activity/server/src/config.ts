@@ -26,10 +26,28 @@ export interface ServerConfig {
   staticDir: string | null;
   discordApiBase: string;
   backpressure: BackpressureConfig;
+  media: MediaLimits;
+  /** Admission requests (/api/token, /api/session) allowed per client IP per minute. */
+  admissionRatePerMinute: number;
+  /** How long a validated activity-instance participant list is reused, in milliseconds. 0 disables the cache. */
+  instanceCacheMs: number;
   maxRooms: number;
   maxRoomMembers: number;
   heartbeatIntervalMs: number;
   helloTimeoutMs: number;
+}
+
+export interface MediaLimits {
+  /** Largest accepted VideoChunk payload (a keyframe). Must stay well below backpressure.hardLimitBytes. */
+  maxVideoChunkBytes: number;
+  /** Largest accepted AudioChunk payload. */
+  maxAudioChunkBytes: number;
+  /** Largest accepted JSON config payload. */
+  maxConfigBytes: number;
+  /** Sustained media rate accepted from the host connection, bytes per second. */
+  hostBytesPerSecond: number;
+  /** Burst allowance for host media, bytes. Several maximal video chunks. */
+  hostBurstBytes: number;
 }
 
 export class ConfigError extends Error {
@@ -78,6 +96,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const clientSecret = env.DISCORD_CLIENT_SECRET?.trim() ?? '';
   const botToken = env.DISCORD_BOT_TOKEN?.trim() ?? '';
   const haveAll = clientId !== '' && clientSecret !== '' && botToken !== '';
+  if (dev && (clientId !== '' || clientSecret !== '' || botToken !== '')) {
+    throw new ConfigError(
+      'HOD1_DEV=1 is refused while Discord credentials are set: dev mode skips every Discord check. Unset HOD1_DEV or the credentials.',
+    );
+  }
   if (!dev && !haveAll) {
     const missing = [
       clientId === '' ? 'DISCORD_CLIENT_ID' : null,
@@ -116,6 +139,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       hardLimitBytes: dropThreshold * 32,
       keyframeRetryMs: 1000,
     },
+    media: {
+      // A relayed keyframe may start when the buffer is at most hardLimit/2, so cap each chunk at hardLimit/4.
+      maxVideoChunkBytes: Math.min(1024 * 1024, Math.floor((dropThreshold * 32) / 4)),
+      maxAudioChunkBytes: 64 * 1024,
+      maxConfigBytes: 16 * 1024,
+      hostBytesPerSecond: intFrom(env.HOD1_HOST_MEDIA_BYTES_PER_SECOND, 2 * 1024 * 1024, 'HOD1_HOST_MEDIA_BYTES_PER_SECOND', 1024),
+      hostBurstBytes: 4 * 1024 * 1024,
+    },
+    admissionRatePerMinute: intFrom(env.HOD1_ADMISSION_RATE_PER_MINUTE, 30, 'HOD1_ADMISSION_RATE_PER_MINUTE', 1),
+    instanceCacheMs: intFrom(env.HOD1_INSTANCE_CACHE_MS, 5000, 'HOD1_INSTANCE_CACHE_MS', 0),
     maxRooms: intFrom(env.HOD1_MAX_ROOMS, 200, 'HOD1_MAX_ROOMS', 1),
     maxRoomMembers: intFrom(env.HOD1_MAX_ROOM_MEMBERS, 50, 'HOD1_MAX_ROOM_MEMBERS', 1),
     heartbeatIntervalMs: 15_000,
