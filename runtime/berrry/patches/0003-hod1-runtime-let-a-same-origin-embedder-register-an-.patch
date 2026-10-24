@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ahadfahim <ahadfahim201@gmail.com>
+Date: Sat, 24 Oct 2026 07:23:36 -0400
+Subject: [PATCH] hod1-runtime: let a same-origin embedder register an app it
+ holds in memory
+
+The Discord Activity's runtime adapter runs this page in a same-origin
+iframe and already holds the visitor's game folder as File objects. It
+sets iframe.wineEmbeddedApps = { id: entry } before navigating the frame;
+the page clones each plain-data entry (blob: file URLs, exeUrl for the
+main image) into its own realm and registers it, so ?app=<id> boots it
+through the ordinary registry path with no server copy.
+---
+ index.html | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/index.html b/index.html
+index 67b163d65..9183341bf 100644
+--- a/index.html
++++ b/index.html
+@@ -2169,6 +2169,27 @@ Resource-aware Win98 emulator
+     const DEBUG_ONLY_APPS = window.wineApps.DEBUG_ONLY_APPS;
+     const appFileUrl = window.wineApps.appFileUrl;
+ 
++    // Embedder-fed apps. A same-origin page that hosts this one in an iframe
++    // can register a program whose files it already holds (a folder the
++    // visitor picked), so `?app=<id>` launches it with no server copy: the
++    // embedder sets `iframe.wineEmbeddedApps = { <id>: entry }` before it
++    // navigates the frame. An entry is a lib/apps.js entry in plain data,
++    // whose file URLs are blob: URLs; `exeUrl` supplies the main image's
++    // bytes while `exe` stays the name the guest sees for itself. The entry
++    // is cloned into this realm so the shell only ever sees its own objects.
++    (() => {
++      let embedded = null;
++      try { embedded = window.frameElement && window.frameElement.wineEmbeddedApps; } catch (_) {}
++      if (!embedded || typeof embedded !== 'object') return;
++      for (const id of Object.keys(embedded)) {
++        const app = JSON.parse(JSON.stringify(embedded[id]));
++        const exeUrl = app.exeUrl;
++        delete app.exeUrl;
++        if (exeUrl) app.exeBytes = () => WineAssembly.fetchAssetBytes(exeUrl);
++        apps[id] = app;
++      }
++    })();
++
+     // Public apps are the default everywhere, including localhost screenshot
+     // proxies. Opt into unpublished local apps with ?candidates; ?prod still
+     // takes precedence for release previews.

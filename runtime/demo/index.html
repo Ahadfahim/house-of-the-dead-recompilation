@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HOD1 runtime demo</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; }
+    body { margin: 0; padding: 16px; background: #111; color: #ddd; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0; }
+    #stage { background: #000; width: min(100%, 960px); aspect-ratio: 4 / 3; display: grid; place-items: center; }
+    #stage canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+    #status { font-family: ui-monospace, monospace; white-space: pre-wrap; color: #9c9; }
+    #error { color: #f88; white-space: pre-wrap; }
+    small { color: #999; }
+  </style>
+</head>
+<body>
+  <h1>Original The House of the Dead (1998 PC) on berrry-wine</h1>
+  <p><small>Select your own game folder. Files stay in this browser: nothing is uploaded.</small></p>
+  <div class="row">
+    <label>Game folder <input id="folder" type="file" webkitdirectory multiple></label>
+    <button id="pick" type="button">Choose with directory picker</button>
+    <button id="stop" type="button" disabled>Stop</button>
+  </div>
+  <div id="stage"></div>
+  <p id="status">idle</p>
+  <p id="error"></p>
+  <script type="module" src="./demo.js"></script>
+</body>
+</html>

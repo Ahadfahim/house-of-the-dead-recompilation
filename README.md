@@ -4,7 +4,7 @@ Workspace for bringing the **original The House of the Dead (HOD1)** to a browse
 
 ## Project status
 
-The active input is the original HOD1 collection under the local toolkit's `game-input/The.House.of.The.Dead.Collection` directory. A static audit identified a 1998 Windows x86 `THOTD.EXE` and original PC game data. An initial official Boxedwine web experiment reached a DirectDraw flip, then failed with a WebAssembly runtime error before showing a recognizable game frame. A working browser runtime, playable proof, and Discord Activity have not been demonstrated. See [original HOD1 scope and acceptance gates](docs/ORIGINAL_HOD1.md) and the [Discord Activity integration contract](docs/DISCORD_CONTRACT.md).
+The active input is the original HOD1 collection under the local toolkit's `game-input/The.House.of.The.Dead.Collection` directory. A static audit identified a 1998 Windows x86 `THOTD.EXE` and original PC game data. An initial official Boxedwine web experiment reached a DirectDraw flip, then failed with a WebAssembly runtime error before showing a recognizable game frame. The reproducible `berrry-wine` browser runtime package and `Hod1Runtime` adapter live under `runtime/`; see [browser runtime packaging and adapter guide](docs/RUNTIME.md), [original HOD1 scope and acceptance gates](docs/ORIGINAL_HOD1.md), and the [Discord Activity integration contract](docs/DISCORD_CONTRACT.md).
 
 Two desktop players are a **provisional proof target**, not a final player-count or platform decision. The first implementation must be driven by the original game's actual binary route and input capabilities; a web shell or placeholder game does not count as a port.
 

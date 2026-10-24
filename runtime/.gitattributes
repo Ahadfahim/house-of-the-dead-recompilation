@@ -1,0 +1,11 @@
+# The build runs under Git Bash on Windows, where the system Git config sets
+# core.autocrlf=true. Keep shell scripts LF and patches byte-exact.
+*.sh text eol=lf
+berrry/patches/** -text
+berrry/patches/series text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.ts text eol=lf
+*.json text eol=lf
+*.html text eol=lf

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ahadfahim <ahadfahim201@gmail.com>
+Date: Fri, 23 Oct 2026 17:12:07 -0400
+Subject: [PATCH 2/2] hod1-probe: register local hod1 app (THOTD.EXE + tree
+ manifest)
+
+Local-only probe entry: the tree under test/binaries/candidates/hod1 is
+a junction to a private copy of the installed game, mounted at c:\ so
+the game's cwd-relative ART/SOUND/SPRITE opens resolve.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/apps.js | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/lib/apps.js b/lib/apps.js
+index c6009a0cb..57932cac1 100644
+--- a/lib/apps.js
++++ b/lib/apps.js
+@@ -2998,6 +2998,16 @@
+           ],
+         },
+       },
++      // Sega's The House of the Dead (1998 PC), local probe only. The tree is
++      // a junction to the probe's own copy of the installed game; the
++      // manifest is tools/gen-tree-manifest.js with DxWnd/ and Music/ left out.
++      // Everything mounts at c:\ (the game opens its data relative to cwd).
++      hod1: {
++        exe: 'test/binaries/candidates/hod1/THOTD.EXE',
++        files: [],
++        localFileManifest: 'test/binaries/candidates/hod1/.wine-assembly-browser.json',
++        requiredFiles: true,
++      },
+       generally: {
+         exe: generallyRoot + 'GeneRally.exe',
+         files: [],
