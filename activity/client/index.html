@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>House of the Dead Co-op Activity</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header id="topbar">
+        <span id="title">HOD1 Co-op</span>
+        <span id="role-badge" class="badge" hidden></span>
+        <span id="conn-status" class="status">starting</span>
+      </header>
+      <main id="main">
+        <section id="stage">
+          <div id="viewport" tabindex="0" aria-label="Game viewport"></div>
+          <pre id="stats" hidden></pre>
+          <div id="overlay" hidden></div>
+        </section>
+        <aside id="side">
+          <h2>Players</h2>
+          <ul id="roster"></ul>
+          <p id="roster-note" class="note"></p>
+          <h2>Log</h2>
+          <ul id="log"></ul>
+        </aside>
+      </main>
+    </div>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
