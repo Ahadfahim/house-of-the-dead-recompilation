@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -367,6 +370,47 @@ describe('DEV mode end-to-end relay', () => {
       body: JSON.stringify({ code: 'x' }),
     });
     expect(token.status).toBe(503);
+  });
+
+  it('serves /runtime/berrry and /runtime/hod1 on the same origin when HOD1_RUNTIME_DIST exists', async () => {
+    const tmpRuntime = fs.mkdtempSync(path.join(os.tmpdir(), 'hod1-runtime-dist-'));
+    try {
+      const berrryDir = path.join(tmpRuntime, 'berrry', 'build');
+      const hod1Dir = path.join(tmpRuntime, 'hod1');
+      fs.mkdirSync(berrryDir, { recursive: true });
+      fs.mkdirSync(hod1Dir, { recursive: true });
+      fs.writeFileSync(path.join(tmpRuntime, 'berrry', 'index.html'), '<!doctype html><canvas id="screen"></canvas>');
+      fs.writeFileSync(path.join(tmpRuntime, 'berrry', 'build-info.js'), 'window.WINE_BUILD = "test";\n');
+      fs.writeFileSync(path.join(berrryDir, 'wine-assembly.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+      fs.writeFileSync(path.join(hod1Dir, 'index.js'), 'export class Hod1Runtime {}\n');
+
+      await server.close();
+      server = await startServer(
+        loadConfig({ HOD1_DEV: '1', PORT: '0', HOD1_RUNTIME_DIST: tmpRuntime }),
+        { logger: silentLogger },
+      );
+
+      const pageRes = await fetch(`http://127.0.0.1:${server.port}/runtime/berrry/index.html`);
+      expect(pageRes.status).toBe(200);
+      expect(pageRes.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+      expect(pageRes.headers.get('cache-control')).toContain('no-cache');
+      expect(await pageRes.text()).toContain('<canvas id="screen">');
+
+      const wasmRes = await fetch(`http://127.0.0.1:${server.port}/runtime/berrry/build/wine-assembly.wasm`);
+      expect(wasmRes.status).toBe(200);
+      expect(wasmRes.headers.get('content-type')).toContain('application/wasm');
+
+      const adapterRes = await fetch(`http://127.0.0.1:${server.port}/runtime/hod1/index.js`);
+      expect(adapterRes.status).toBe(200);
+      expect(adapterRes.headers.get('content-type')).toContain('text/javascript');
+      expect(await adapterRes.text()).toContain('export class Hod1Runtime');
+
+      const missingRes = await fetch(`http://127.0.0.1:${server.port}/runtime/hod1/missing.js`);
+      expect(missingRes.status).toBe(404);
+      expect(await missingRes.json()).toMatchObject({ error: 'runtime_not_built' });
+    } finally {
+      fs.rmSync(tmpRuntime, { recursive: true, force: true });
+    }
   });
 
   it('decodes every frame the server sends with the shared protocol', async () => {

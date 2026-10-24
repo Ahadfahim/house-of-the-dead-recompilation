@@ -24,6 +24,8 @@ export interface ServerConfig {
   ticketTtlMs: number;
   allowedOrigins: string[];
   staticDir: string | null;
+  /** Directory containing staged `berrry/` and `hod1/` runtime bundles (`<repoRoot>/runtime/dist` by default). */
+  runtimeDistDir: string | null;
   discordApiBase: string;
   backpressure: BackpressureConfig;
   media: MediaLimits;
@@ -83,6 +85,12 @@ function defaultStaticDir(): string | null {
   return path.resolve(here, '..', '..', 'client', 'dist');
 }
 
+function defaultRuntimeDistDir(): string | null {
+  // dist/index.js -> ../../../runtime/dist ; src/config.ts -> ../../../runtime/dist
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(here, '..', '..', '..', 'runtime', 'dist');
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): ServerConfig {
   const dev = env.HOD1_DEV === '1';
   const host = (env.HOST?.trim() || (dev ? '127.0.0.1' : '0.0.0.0'));
@@ -116,6 +124,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
 
   const staticEnv = env.HOD1_STATIC_DIR?.trim();
+  const runtimeDistEnv = env.HOD1_RUNTIME_DIST?.trim();
   const dropThreshold = intFrom(env.HOD1_BACKPRESSURE_BYTES, 128 * 1024, 'HOD1_BACKPRESSURE_BYTES', 1024);
 
   return {
@@ -132,6 +141,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       .map((s) => s.trim())
       .filter(Boolean),
     staticDir: staticEnv === undefined || staticEnv === '' ? defaultStaticDir() : staticEnv,
+    runtimeDistDir:
+      runtimeDistEnv === undefined || runtimeDistEnv === ''
+        ? defaultRuntimeDistDir()
+        : path.resolve(runtimeDistEnv),
     discordApiBase: DEFAULT_DISCORD_API,
     backpressure: {
       dropThresholdBytes: dropThreshold,

@@ -341,7 +341,30 @@ export class App {
     this.ui.mount(display);
     this.overlay.setActive(1, true);
 
-    await runtime.start();
+    const statusSource = runtime as RuntimeAdapter & {
+      onStatus?: (listener: (text: string) => void) => (() => void) | void;
+    };
+    const unsubStatus =
+      typeof statusSource.onStatus === 'function'
+        ? statusSource.onStatus((text) => {
+            this.ui.showMessage('Starting game', [text]);
+            this.ui.log('info', `runtime: ${text}`);
+          })
+        : undefined;
+    try {
+      await runtime.start();
+    } catch (error) {
+      if (typeof unsubStatus === 'function') unsubStatus();
+      this.composite?.stop();
+      this.composite = null;
+      runtime.setOverlay?.(null);
+      await runtime.stop().catch(() => undefined);
+      this.ui.showMessage('Cannot start runtime', [(error as Error).message], 'warn');
+      this.ui.log('error', `runtime start failed: ${(error as Error).message}`);
+      return;
+    }
+    if (typeof unsubStatus === 'function') unsubStatus();
+
     const streamer = new HostStreamer({
       canvas: display,
       audioContext: ctx,

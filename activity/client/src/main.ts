@@ -1,4 +1,9 @@
 import { App } from './app';
+import { hasOriginalRuntime, originalRuntimeFactory, registerOriginalRuntime } from './runtime';
+
+if (!hasOriginalRuntime()) {
+  registerOriginalRuntime(originalRuntimeFactory());
+}
 
 const app = new App();
 void app.run();

@@ -1,4 +1,5 @@
 import { FixtureRuntime, FIXTURE_LABEL } from './fixture';
+import { originalRuntimeFactory } from './original';
 import { RuntimeUnavailableError, type RuntimeAdapter } from './types';
 
 export interface RuntimeOption {
@@ -23,14 +24,24 @@ const fixtureOption: RuntimeOption = {
   create: () => new FixtureRuntime(),
 };
 
-let originalFactory: (() => RuntimeAdapter) | null = null;
+const defaultOriginalFactory: () => RuntimeAdapter = originalRuntimeFactory();
+let originalFactory: (() => RuntimeAdapter) | null = defaultOriginalFactory;
 
 /**
- * Register the real game adapter (built separately). Until then the original runtime reports
- * `runtimeUnavailable` and only the labeled fixture can host.
+ * Register the real game adapter (or pass `null` in tests to simulate an unbuilt/unregistered state).
  */
-export function registerOriginalRuntime(factory: () => RuntimeAdapter): void {
+export function registerOriginalRuntime(factory: (() => RuntimeAdapter) | null): void {
   originalFactory = factory;
+}
+
+/** Restore the default `OriginalHod1RuntimeAdapter` factory. */
+export function resetOriginalRuntime(): void {
+  originalFactory = defaultOriginalFactory;
+}
+
+/** True when an original game runtime factory is currently registered. */
+export function hasOriginalRuntime(): boolean {
+  return originalFactory !== null;
 }
 
 export function runtimeOptions(): RuntimeOption[] {

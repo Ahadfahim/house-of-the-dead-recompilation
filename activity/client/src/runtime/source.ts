@@ -85,8 +85,19 @@ export async function pickGameFolder(): Promise<RuntimeSource | null> {
     input.type = 'file';
     input.multiple = true;
     (input as HTMLInputElement & { webkitdirectory: boolean }).webkitdirectory = true;
-    input.addEventListener('change', () => resolve(input.files !== null && input.files.length > 0 ? input.files : null));
-    input.addEventListener('cancel', () => resolve(null));
+    input.style.position = 'fixed';
+    input.style.left = '-9999px';
+    input.style.opacity = '0';
+    input.style.pointerEvents = 'none';
+    const done = (files: FileList | null): void => {
+      input.remove();
+      resolve(files);
+    };
+    input.addEventListener('change', () => done(input.files !== null && input.files.length > 0 ? input.files : null), {
+      once: true,
+    });
+    input.addEventListener('cancel', () => done(null), { once: true });
+    document.body?.appendChild(input);
     input.click();
   });
 }

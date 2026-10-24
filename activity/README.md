@@ -1,8 +1,8 @@
 # HOD1 Discord Activity (host-streaming shell)
 
-An engine-independent Discord Activity for two-player co-op. It does **not** contain the game. One participant (the **host**) runs the game runtime in their own browser from their own local files; everyone else receives the host's encoded video and audio and sends their input back. The server never stores or relays game files.
+An engine-independent Discord Activity for two-player co-op. It does **not** contain proprietary game data. One participant (the **host**) runs the game runtime in their own browser from their own local files; everyone else receives the host's encoded video and audio and sends their input back. The server never stores or relays game files.
 
-Status: the shell, protocol, room server and client are complete and tested. The only runtime shipped is a **labeled fixture** (`TEST FIXTURE - not the game`). The real original-HOD1 runtime is built separately and plugs in through the adapter below. Nothing here has been run inside Discord yet (no Discord application was created); see [Verification](#verification).
+Status: the shell, protocol, room server, client, and `OriginalHod1RuntimeAdapter` wiring are complete and tested. The chooser offers both **Original The House of the Dead** (which dynamically loads `/runtime/hod1/index.js` and boots `/runtime/berrry/` in a same-origin hidden iframe against the host's local game folder) and the explicitly **labeled fixture** (`TEST FIXTURE - not the game`). Nothing here has been run inside Discord yet (no Discord application was created); see [Verification](#verification).
 
 ```
 host browser                         room server (Node)                guest / spectator browsers
@@ -19,8 +19,8 @@ host browser                         room server (Node)                guest / s
 | Path | Purpose |
 | --- | --- |
 | `shared/` | Binary wire protocol (header + payloads), input record, close codes. TypeScript source consumed by both sides. |
-| `server/` | Node 20+, Express + `ws`. OAuth code exchange, instance admission, tickets, rooms, relay, backpressure. |
-| `client/` | Vite + TypeScript SPA. Discord SDK handshake, runtime adapter, fixture, host streamer, guest viewer, input. |
+| `server/` | Node 20+, Express + `ws`. OAuth code exchange, instance admission, tickets, rooms, relay, backpressure, `/runtime/*` static mounting. |
+| `client/` | Vite + TypeScript SPA. Discord SDK handshake, runtime adapter (`OriginalHod1RuntimeAdapter` + `FixtureRuntime`), host streamer, guest viewer, input. |
 | `scripts/dev.mjs` | Runs the server (dev mode) and the Vite dev server together. |
 
 ## Quick start
@@ -31,16 +31,20 @@ Requires Node 20.19 or newer.
 cd activity
 npm ci
 npm run build     # type-checks everything, bundles the server, builds the client
-npm test          # vitest: protocol, rooms, admission, backpressure, DEV-mode relay, input, runtime sources
+npm test          # vitest: protocol, rooms, admission, backpressure, DEV-mode relay, input, runtime sources & wiring
 npm run dev       # server on 127.0.0.1:8787 (INSECURE dev mode) + client on http://127.0.0.1:5173
 ```
+
+To host the **Original The House of the Dead (1998 PC)** runtime locally:
+1. Build and stage the runtime bundle from the repository root (`bash scripts/build-runtime.sh`), which populates `runtime/dist/berrry/` and `runtime/dist/hod1/` (or set `HOD1_RUNTIME_DIST` to a staged `runtime/dist` directory).
+2. In Tab A, click **Host: Original The House of the Dead** and select your local folder containing `THOTD.EXE` and `GAMEBIOS.DLL`.
 
 ### Local two-tab dev flow (no Discord)
 
 1. `npm run dev`.
-2. Tab A: open `http://127.0.0.1:5173/?user=alice&name=Alice`, click **Host: TEST FIXTURE - not the game**. You become Host, Player 1, and the test pattern starts streaming.
-3. Tab B: open `http://127.0.0.1:5173/?user=bob&name=Bob` and click **Join without a runtime**. You become Guest, Player 2: the stream appears, the stats overlay shows rtt/fps/decode queue, and your cyan crosshair follows your pointer. Left click fires (a shot flash appears in the stream), right click reloads, Enter/Space is start.
-4. Tab C with another `?user=` is a spectator. Close tab A to see the room fall back to "waiting for a host"; open a tab that hosts the fixture to elect a new one.
+2. Tab A: open `http://127.0.0.1:5173/?user=alice&name=Alice`, click **Host: Original The House of the Dead** (requires a staged `runtime/dist` and your local game folder) or **Host: TEST FIXTURE - not the game**. You become Host, Player 1, and the stream starts.
+3. Tab B: open `http://127.0.0.1:5173/?user=bob&name=Bob` and click **Join without a runtime**. You become Guest, Player 2: the stream appears, the stats overlay shows rtt/fps/decode queue, and your cyan crosshair follows your pointer. Left click fires, right click reloads, Enter/Space is start.
+4. Tab C with another `?user=` is a spectator. Close tab A to see the room fall back to "waiting for a host"; open a tab that hosts a runtime to elect a new one.
 
 Keep the host tab visible while testing: browsers throttle hidden tabs. The fixture and the capture loop use timers as well as `requestAnimationFrame`, but a runtime that depends only on `requestAnimationFrame` pauses (and the stream freezes) when the host tab is hidden.
 
@@ -60,6 +64,7 @@ Copy `.env.example` to `.env` (git-ignored) or use your host's secret store. The
 | `PORT`, `HOST` | no | Default `8787` and `0.0.0.0` (`127.0.0.1` in dev mode). |
 | `HOD1_ALLOWED_ORIGINS` | no | Comma-separated WebSocket `Origin` allow-list, e.g. `https://<client-id>.discordsays.com`. Empty means no Origin check (the ticket is still required). |
 | `HOD1_STATIC_DIR` | no | Built client directory to serve. Defaults to `../client/dist` next to the server. |
+| `HOD1_RUNTIME_DIST` | no | Staged runtime directory containing `berrry/` and `hod1/`, mounted at `/runtime/berrry` and `/runtime/hod1`. Defaults to `../../runtime/dist` (`<repoRoot>/runtime/dist`). |
 | `HOD1_BACKPRESSURE_BYTES` | no | Per-client buffered bytes before delta video frames are dropped, default 131072. |
 | `HOD1_MAX_ROOMS`, `HOD1_MAX_ROOM_MEMBERS` | no | Limits, default 200 and 50. |
 | `HOD1_DEV` | dev only | `1` enables [dev mode](#dev-mode-insecure). |
@@ -80,7 +85,7 @@ Do this in your own application (one has not been created for this repository):
    | `/ws` | `your-server.example.com` |
    | `/` | `your-client.example.com` (the static SPA origin) |
 
-   The simplest deployment is one origin: run the server (it serves `client/dist` too) and map `/`, `/api` and `/ws` all to it.
+   The simplest deployment is one origin: run the server (it serves `client/dist` and `/runtime/*` too) and map `/`, `/api` and `/ws` all to it.
 5. Launch the Activity from a voice channel. The SPA talks to relative `/api/...` and `wss://{client-id}.discordsays.com/ws`, so Discord's proxy and CSP are respected. No third-party domains are loaded (the SDK is bundled, fonts are system fonts, AudioWorklets are served from the same origin, avatars are not fetched).
 
 Discord supports WebSockets through the proxy but not WebRTC, which is why the stream is carried over the WebSocket.
@@ -137,7 +142,7 @@ interface RuntimeAdapter {
 ```
 
 - `runtime/source.ts` has `pickGameFolder()` (File System Access API, falling back to a `webkitdirectory` input), and `walkSource()` / `findEntry()` that list files identically for both source kinds. Files are read in the browser only; nothing is uploaded.
-- Register the real adapter with `registerOriginalRuntime(() => new MyRuntime())` (`runtime/registry.ts`). Until then the "Original" option shows `runtimeUnavailable` and only the fixture can host.
+- `runtime/original.ts` defines `OriginalHod1RuntimeAdapter`, registered by default in `runtime/registry.ts`. It dynamically imports `/runtime/hod1/index.js` and configures `Hod1Runtime` with `baseUrl: '/runtime/berrry/'`. If the runtime bundle is not staged yet, `load()` throws an actionable `RuntimeUnavailableError` explaining how to build it (`bash scripts/build-runtime.sh`).
 - **Overlay hook.** A real light-gun game draws no cursor. If the adapter implements `setOverlay`, the Activity hands it a painter and the adapter calls it after drawing each frame into its 2D canvas, so the host's picture (and therefore the stream) contains a crosshair for every active slot. Adapters that cannot expose a 2D context (WebGL) omit it, and the Activity composites the canvas plus crosshairs on its own surface; such a runtime must keep its drawing buffer readable (`preserveDrawingBuffer`).
 - **Local crosshair.** The guest additionally draws its own crosshair immediately from its pointer (no network delay), using the same letterbox geometry as input mapping. The host-baked crosshair for the guest's slot arrives one round trip later and trails slightly while the pointer moves, then coincides. A future protocol revision that carries aim out of band would let guests suppress that echo; the protocol was kept as specified here.
 
@@ -149,7 +154,7 @@ interface RuntimeAdapter {
 | Discord SDK handshake, token exchange, instance check | Real code paths; exercised only against mocked Discord APIs, never against Discord itself. |
 | WebCodecs host encode / guest decode, Opus AudioWorklet path, input mapping, local crosshair | Real; exercised in desktop Chromium with the fixture (see below). |
 | `FixtureRuntime` ("TEST FIXTURE - not the game") | Test pattern, shot flashes, test tone. Proves plumbing only. It says nothing about the original game, its determinism, or its performance. |
-| Original HOD1 runtime | Not part of this directory. |
+| `OriginalHod1RuntimeAdapter` ("Original The House of the Dead (1998 PC) on berrry-wine") | Wired via `registerOriginalRuntime` to `/runtime/hod1/index.js` and `/runtime/berrry/` (served from `runtime/dist` or `HOD1_RUNTIME_DIST`). |
 
 ## Verification
 
@@ -162,7 +167,7 @@ interface RuntimeAdapter {
 - Host uplink carries one copy of the stream per viewer (no SFU). Fine for 2 players plus a few spectators.
 - No timestamp-based A/V sync: audio plays from a ~60 ms jitter buffer and video is drawn as soon as decoded.
 - The host tab must stay open; there is no host-reconnect grace period, so a host that drops loses the role to the next runtime holder (or the room waits).
-- The server is a single process; tickets and rooms are in memory. No per-IP rate limiting on `/api/*`.
+- The server is a single process; tickets and rooms are in memory.
 - Avatars are not displayed (Discord's CDN needs its own URL mapping).
 - `npm audit` reports `zod` (a dependency of `@discord/embedded-app-sdk`) with no upstream fix; it is client-side and validates messages from Discord's own host window.
 - Browsers need WebCodecs (`VideoEncoder`/`VideoDecoder`, plus `AudioEncoder`/`AudioDecoder` for sound). Without them a client can only show an error.

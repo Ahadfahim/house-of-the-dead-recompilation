@@ -26,6 +26,22 @@ function asString(value: unknown, maxLength: number): string | null {
   return typeof value === 'string' && value.length > 0 && value.length <= maxLength ? value : null;
 }
 
+function setRuntimeHeaders(res: Response, filePath: string): void {
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (filePath.endsWith('.wasm')) {
+    res.setHeader('Content-Type', 'application/wasm');
+  } else if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) {
+    res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+  }
+  if (
+    filePath.endsWith('.html') ||
+    filePath.endsWith('build-info.js') ||
+    filePath.endsWith('BUILD.json')
+  ) {
+    res.setHeader('Cache-Control', 'no-cache');
+  }
+}
+
 export function createApp(deps: AppDeps): express.Express {
   const { config, fetchImpl, now, logger } = deps;
   const app = express();
@@ -104,6 +120,30 @@ export function createApp(deps: AppDeps): express.Express {
 
   app.get('/healthz', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  const runtimeDistDir = config.runtimeDistDir ?? null;
+  if (runtimeDistDir !== null) {
+    app.use(
+      '/runtime/berrry',
+      express.static(path.join(runtimeDistDir, 'berrry'), {
+        index: 'index.html',
+        setHeaders: setRuntimeHeaders,
+      }),
+    );
+    app.use(
+      '/runtime/hod1',
+      express.static(path.join(runtimeDistDir, 'hod1'), {
+        index: 'index.js',
+        setHeaders: setRuntimeHeaders,
+      }),
+    );
+  }
+  app.use('/runtime', (_req, res) => {
+    res.status(404).json({
+      error: 'runtime_not_built',
+      message: 'Original HOD1 runtime bundle is not staged in runtime/dist. Run bash scripts/build-runtime.sh first.',
+    });
   });
 
   const staticDir = config.staticDir;
