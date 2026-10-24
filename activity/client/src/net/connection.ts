@@ -86,9 +86,11 @@ export class Connection {
     this.ws = ws;
     ws.onopen = () => {
       this.attempt = 0;
-      this.opts.onState('open');
       const hello = this.opts.hello();
+      // The callback may synchronously announce host media. The server rejects every
+      // non-Hello frame until it has accepted Hello, so put it on the wire first.
       ws.send(encodeJsonMessage(MessageType.Hello, { protocol: PROTOCOL_VERSION, ...hello }));
+      this.opts.onState('open');
       this.startPing();
     };
     ws.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {

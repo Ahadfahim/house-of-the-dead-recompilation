@@ -1,5 +1,6 @@
 import {
   MessageType,
+  NEUTRAL_INPUT,
   decodeInput,
   decodeJsonPayload,
   encodeInput,
@@ -205,6 +206,7 @@ export class App {
         this.streamer?.announce();
         break;
       case 'reconnecting':
+        this.input.reset();
         this.ui.setStatus(`reconnecting: ${detail ?? ''}`, 'warn');
         this.ui.log('warn', `connection lost: ${detail ?? ''}`);
         break;
@@ -235,7 +237,14 @@ export class App {
       case MessageType.Roster: {
         const body = decodeJsonPayload(message);
         if (!isRosterPayload(body)) return;
+        const previousSlots = new Set(this.roster?.members.map((m) => m.slot).filter((slot) => slot === 2) ?? []);
         this.roster = body;
+        // Input is stateful in the runtime. If the guest disappears while holding
+        // a button, there can be no pointer/key release frame from that client.
+        if (this.hosting && previousSlots.has(2) && !body.members.some((m) => m.slot === 2)) {
+          this.runtime?.setInput(2, { ...NEUTRAL_INPUT });
+          this.overlay.setInput(2, { ...NEUTRAL_INPUT });
+        }
         for (const slot of [1, 2] as const) this.overlay.setActive(slot, body.members.some((m) => m.slot === slot));
         this.renderRoster();
         return;
