@@ -1,0 +1,17 @@
+{
+  "name": "@hod1/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Original The House of the Dead (1998 PC) on berrry-wine: build, Activity RuntimeAdapter, demo and smoke test.",
+  "scripts": {
+    "build": "bash berrry/build.sh",
+    "typecheck": "tsc -p hod1/tsconfig.json --noEmit",
+    "serve": "node demo/serve.mjs",
+    "smoke": "node demo/smoke.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.56.1",
+    "typescript": "^5.9.3"
+  }
+}

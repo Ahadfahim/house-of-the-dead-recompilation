@@ -1,0 +1,5 @@
+[submodule "runtime/berrry/upstream"]
+	path = runtime/berrry/upstream
+	url = https://github.com/vgrichina/berrry-wine
+	shallow = true
+	ignore = dirty

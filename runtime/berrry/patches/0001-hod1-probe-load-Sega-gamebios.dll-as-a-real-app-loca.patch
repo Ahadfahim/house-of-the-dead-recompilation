@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ahadfahim <ahadfahim201@gmail.com>
+Date: Fri, 23 Oct 2026 17:06:52 -0400
+Subject: [PATCH 1/2] hod1-probe: load Sega gamebios.dll as a real app-local PE
+
+The House of the Dead (1998 PC) imports gbInitDeviceDriver and three
+light-gun exports from its own gamebios.dll. Served by the generic stub
+thunk it trapped at the first call; loaded as a real PE it reads
+C:\WINDOWS\GAMEBIOS.INI, finds none and reports no device, and the game
+falls back to mouse input.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/dll-registry.js | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/lib/dll-registry.js b/lib/dll-registry.js
+index 72b18b089..811b4f657 100644
+--- a/lib/dll-registry.js
++++ b/lib/dll-registry.js
+@@ -88,6 +88,8 @@ const APP_LOCAL_DLLS = [
+   // not loaded as the real PE traps on its first call (Arcanum's
+   // _AIL_quick_startup@20).
+   'mss32.dll', 'binkw32.dll',
++  // Sega's light-gun BIOS beside The House of the Dead (1998 PC).
++  'gamebios.dll',
+   // Microsoft Interactive Music 2.5 (the AudioActive engine and its software
+   // synthesizer) and the AudioMan mixer under it, shipped beside LithTech
+   // games. Blood 2's ima.dll imports the first two and is itself

@@ -1,0 +1,3 @@
+# Build outputs and local deps; never commit the staged runtime, wasm or game data.
+dist/
+node_modules/
