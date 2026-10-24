@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import type { ServerConfig } from './config';
+import { createGameAssetsRouter, initGameAssets } from './assets';
+import { isLoopbackHost, type ServerConfig } from './config';
 import {
   AdmissionError,
   INSTANCE_ID_PATTERN,
@@ -66,6 +67,10 @@ export function createApp(deps: AppDeps): express.Express {
     }
     next();
   };
+
+  // Hosted game data is mounted before the JSON API so it keeps its own caching headers.
+  const gameAssets = initGameAssets(config.gamePackDir, logger, isLoopbackHost(config.host));
+  app.use('/api/game-assets', createGameAssetsRouter(gameAssets));
 
   const api = express.Router();
   api.use((_req, res, next) => {

@@ -22,6 +22,7 @@ import { Connection, type ConnState } from './net/connection';
 import { createSession, NotInDiscordError, type DiscordParticipant, type SessionProvider } from './net/session';
 import { CompositeSurface, LocalCrosshair } from './overlay/local';
 import { SlotOverlay } from './overlay/crosshair';
+import { HostedAssetsError, HostedGameLoader, type DownloadProgress } from './hosted';
 import { runtimeOptions, type RuntimeOption } from './runtime/registry';
 import { emptyFileList, pickGameFolder } from './runtime/source';
 import type { RuntimeAdapter } from './runtime/types';
@@ -29,10 +30,14 @@ import { Ui } from './ui';
 
 type Hello = { hasRuntime: boolean; runtimeLabel?: string };
 
+const MB = 1024 * 1024;
+
 /**
  * Ties everything together.
- *  - Host (the first participant that brings a runtime): runs the game, captures its canvas
- *    (with per-slot crosshairs), encodes and sends A/V; applies guest input to slot 2.
+ *  - Host (elected by the server: the earliest-joined participant able to host): runs the game,
+ *    captures its canvas (with per-slot crosshairs), encodes and sends A/V; applies guest input
+ *    to slot 2. With hosted game data ("Play") a participant only declares that it CAN host; the
+ *    game data is downloaded and the runtime started only after the server elects it host.
  *  - Guest (slot 2): decodes the stream, draws its own crosshair locally, sends input.
  *  - Spectators: decode and watch.
  */
@@ -43,10 +48,29 @@ export class App {
   private audioContext: AudioContext | null = null;
   private runtime: RuntimeAdapter | null = null;
   private hello: Hello = { hasRuntime: false };
+  /** Set by "Play": game data comes from the server and is fetched only if this client is elected host. */
+  private hosted: { loader: HostedGameLoader; option: RuntimeOption } | null = null;
+  private downloadAbort: AbortController | null = null;
+  /**
+   * Generation of hosted work (game-data download, runtime load/start, streamer boot). Bumped
+   * whenever that work must be abandoned: the role is lost, the connection is replaced or closed
+   * for good, hosting failed, or the app is disposed. Every async completion compares the
+   * generation it started under, so stale work can never install or start anything.
+   */
+  private hostGen = 0;
+  /** Runtime being loaded (not yet installed); disposed at once when its work is abandoned. */
+  private loadingRuntime: RuntimeAdapter | null = null;
+  /** Streamer whose encoders are booting (not yet installed). */
+  private startingStreamer: HostStreamer | null = null;
+  private hostFailure: string | null = null;
+  private progressView: { card: HTMLElement; bar: HTMLProgressElement; text: HTMLElement; file: HTMLElement } | null = null;
+  private lastProgressPaint = 0;
   private streamer: HostStreamer | null = null;
   private composite: CompositeSurface | null = null;
   private viewer: GuestViewer | null = null;
   private displayCanvas: HTMLCanvasElement | null = null;
+  /** The canvas the host path put in displayCanvas (runtime or composite), so only it is cleared on release. */
+  private hostCanvas: HTMLCanvasElement | null = null;
   private gameSize: { width: number; height: number } | null = null;
   private readonly overlay = new SlotOverlay();
   private readonly local = new LocalCrosshair(
@@ -120,28 +144,56 @@ export class App {
       }
       const intro = document.createElement('p');
       intro.textContent =
-        'One player hosts: the game runs in the host’s browser from their own local files and is streamed to the others. ' +
+        'Click Play to join the room. The first player in the room hosts: only their browser downloads the game data ' +
+        'from this server (once, then cached) and runs the game, streaming it to everyone else. ' +
         'The host plays Player 1, the first guest Player 2, everyone else watches.';
       card.append(intro);
       const actions = document.createElement('div');
       actions.className = 'actions';
-      for (const option of runtimeOptions()) actions.append(this.optionButton(option));
+      actions.append(this.playButton());
       const join = document.createElement('button');
       join.className = 'secondary';
-      join.textContent = 'Join without a runtime';
+      join.textContent = 'Join as viewer only';
       const small = document.createElement('small');
-      small.textContent = 'Play as Player 2 if the host has a free slot, otherwise watch.';
+      small.textContent = 'Never hosts and downloads nothing. Player 2 if the host has a free slot, otherwise watch.';
       join.append(small);
       join.addEventListener('click', () => void this.begin(null));
       actions.append(join);
       card.append(actions);
+
+      const dev = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = 'Development options';
+      dev.append(summary);
+      const devActions = document.createElement('div');
+      devActions.className = 'actions';
+      for (const option of runtimeOptions()) devActions.append(this.optionButton(option));
+      dev.append(devActions);
+      card.append(dev);
     });
+  }
+
+  private playButton(): HTMLButtonElement {
+    const original = runtimeOptions().find((o) => o.id === 'original');
+    const button = document.createElement('button');
+    button.className = 'primary';
+    button.textContent = 'Play';
+    const small = document.createElement('small');
+    const available = original?.available === true;
+    small.textContent = available
+      ? 'Joins or creates the room and starts automatically. No folder to pick.'
+      : (original?.unavailableReason ?? 'The game runtime is unavailable.');
+    button.append(small);
+    button.disabled = !available;
+    button.addEventListener('click', () => void this.beginHosted(original!));
+    return button;
   }
 
   private optionButton(option: RuntimeOption): HTMLButtonElement {
     const button = document.createElement('button');
-    button.className = option.isFixture ? 'secondary' : 'primary';
-    button.textContent = option.available ? `Host: ${option.label}` : `Host: ${option.label} (unavailable)`;
+    button.className = 'secondary';
+    const prefix = option.needsFolder ? 'Host from a local folder' : 'Host';
+    button.textContent = option.available ? `${prefix}: ${option.label}` : `${prefix}: ${option.label} (unavailable)`;
     const small = document.createElement('small');
     small.textContent = option.available ? option.description : (option.unavailableReason ?? 'unavailable');
     button.append(small);
@@ -160,10 +212,7 @@ export class App {
         source = await pickGameFolder();
         if (source === null) return;
       }
-      const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-      this.audioContext = ctx;
-      void ctx.resume().catch(() => undefined);
-      ctx.addEventListener('statechange', () => this.updateAudioHint());
+      const ctx = this.openAudio();
       if (option !== null) {
         this.ui.showMessage('Loading', [`Loading ${option.label}…`]);
         runtime = option.create();
@@ -172,30 +221,88 @@ export class App {
       }
     } catch (error) {
       runtime?.dispose();
-      void this.audioContext?.close().catch(() => undefined);
-      this.audioContext = null;
+      this.closeAudio();
       this.showChooser(`Could not start: ${(error as Error).message}`);
       return;
     }
     this.runtime = runtime;
     this.hello = hello;
+    this.startSession();
+  }
+
+  /**
+   * "Play": join the room declaring only that this client CAN host. Nothing is downloaded and no
+   * game runs until the server elects this client host (see applyRole), so a room full of players
+   * who all click Play still has exactly one host and one download.
+   */
+  private async beginHosted(option: RuntimeOption): Promise<void> {
+    // The AudioContext must be created inside the click gesture, before any await.
+    this.openAudio();
+    const loader = new HostedGameLoader();
+    this.ui.showMessage('Checking game data', ['Contacting the game server…']);
+    try {
+      await loader.prepare();
+    } catch (error) {
+      this.closeAudio();
+      this.showChooser(hostedErrorText(error));
+      return;
+    }
+    this.hosted = { loader, option };
+    this.hello = { hasRuntime: true, runtimeLabel: option.label };
+    this.startSession();
+  }
+
+  private openAudio(): AudioContext {
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    this.audioContext = ctx;
+    void ctx.resume().catch(() => undefined);
+    ctx.addEventListener('statechange', () => this.updateAudioHint());
+    return ctx;
+  }
+
+  private closeAudio(): void {
+    void this.audioContext?.close().catch(() => undefined);
+    this.audioContext = null;
+  }
+
+  private startSession(): void {
     this.armAudioGesture();
     this.input.attach();
     this.local.observe();
     this.ui.showMessage('Connecting', ['Joining the room…']);
-    this.conn = new Connection({
+    this.connect();
+    this.statsTimer = setInterval(() => this.renderStats(), 500);
+  }
+
+  /**
+   * (Re)open the room connection with the current hello. Events from a replaced connection are
+   * ignored. The server treats the new connection as the same participant and re-elects the host
+   * from the hello it now carries.
+   */
+  private connect(): void {
+    // A new connection re-earns its role from the server, so work begun under the old one is void.
+    this.abandonHostWork('connection replaced');
+    const previous = this.conn;
+    this.conn = null;
+    previous?.close();
+    const conn: Connection = new Connection({
       getUrl: () => this.session!.getWsUrl(),
       hello: () => this.hello,
-      onMessage: (m) => this.onMessage(m),
-      onState: (s, d) => this.onConnState(s, d),
+      onMessage: (m) => {
+        if (this.conn === conn) this.onMessage(m);
+      },
+      onState: (s, d) => {
+        if (this.conn === conn) this.onConnState(s, d);
+      },
     });
-    this.conn.start();
-    this.statsTimer = setInterval(() => this.renderStats(), 500);
+    this.conn = conn;
+    conn.start();
   }
 
   // ---- connection -----------------------------------------------------------------------
 
   private onConnState(state: ConnState, detail?: string): void {
+    if (this.disposed) return;
     switch (state) {
       case 'connecting':
         this.ui.setStatus('connecting…', 'warn');
@@ -214,6 +321,13 @@ export class App {
         this.ui.setStatus(detail ?? 'disconnected', 'bad');
         this.ui.log('error', `disconnected: ${detail ?? ''}`);
         this.ui.showMessage('Disconnected', [detail ?? 'The connection was closed.'], 'warn');
+        // Terminal (replaced by another tab, room full, protocol error): this page will never
+        // regain a role, so stop any pending or running hosted work right now. Forgetting the
+        // connection marks it terminal: work still in flight (a failure cleanup awaiting
+        // runtime.stop, a queued role change) compares its connection and must not act on it.
+        this.abandonHostWork('connection closed');
+        this.conn = null;
+        this.releaseHostResources(this.runtime, true).catch(() => undefined);
         break;
     }
   }
@@ -231,7 +345,12 @@ export class App {
       case MessageType.Role: {
         const body = decodeJsonPayload(message);
         if (!isRolePayload(body)) return;
-        this.enqueue(() => this.applyRole(body));
+        // Losing (or never getting) the host role cancels pending hosted work right here,
+        // synchronously, instead of waiting behind it in the role queue.
+        if (body.role !== 'host') this.abandonHostWork(`role is now ${body.role}`);
+        const gen = this.hostGen;
+        const conn = this.conn;
+        this.enqueue(() => this.applyRole(body, gen, conn));
         return;
       }
       case MessageType.Roster: {
@@ -297,20 +416,31 @@ export class App {
     });
   }
 
-  private async applyRole(role: RolePayload): Promise<void> {
-    if (this.disposed) return;
+  private async applyRole(role: RolePayload, gen: number, conn: Connection | null): Promise<void> {
+    // A role from a connection that was closed for good or replaced while it waited in the queue
+    // is void, whatever the role: it must not recreate a viewer or hide the disconnect message.
+    if (this.disposed || this.conn !== conn) return;
+    // A host role that was superseded (by a later guest role, a replaced connection, ...) before
+    // its turn in the queue must not start anything.
+    if (role.role === 'host' && !this.isCurrent(gen)) return;
     const previous = this.role;
     this.role = role;
     this.ui.setRole(role.role, role.slot);
     this.ui.log('info', `role: ${role.role}, slot ${role.slot}`);
     if (role.role === 'host') {
+      if (this.runtime === null && this.hosted !== null) await this.loadHostedRuntime(this.hosted, gen);
+      if (!this.isCurrent(gen)) {
+        this.updateInputMode();
+        return;
+      }
       if (this.runtime === null) {
-        this.ui.log('error', 'elected host but no runtime is loaded');
+        if (this.hosted !== null || this.hostFailure === null) this.ui.log('error', 'elected host but no runtime is loaded');
       } else if (!this.hosting) {
-        await this.startHosting(this.runtime);
+        await this.startHosting(this.runtime, gen);
       }
     } else {
       if (this.hosting) await this.stopHosting();
+      if (this.disposed || this.conn !== conn) return; // closed for good while the host side stopped
       const viewer = this.ensureViewer();
       if (viewer !== null && previous !== null && previous.hostUserId !== role.hostUserId) viewer.reset();
       if (role.hostUserId === null) this.showWaiting('Waiting for a host with a game runtime to join…');
@@ -321,83 +451,215 @@ export class App {
 
   // ---- hosting --------------------------------------------------------------------------
 
-  private async startHosting(runtime: RuntimeAdapter): Promise<void> {
+  private isCurrent(gen: number): boolean {
+    return !this.disposed && gen === this.hostGen;
+  }
+
+  /**
+   * Void every in-flight piece of hosted work and release what it created so far: abort the
+   * game-data download, dispose a runtime that is still loading, stop encoders that are still
+   * booting. Synchronous and idempotent; it never waits on the role queue. A runtime that is
+   * already installed is left to its owner (stopHosting / releaseHostResources).
+   */
+  private abandonHostWork(reason: string): void {
+    const pending = this.downloadAbort !== null || this.loadingRuntime !== null || this.startingStreamer !== null;
+    this.hostGen++;
+    const abort = this.downloadAbort;
+    this.downloadAbort = null;
+    const loading = this.loadingRuntime;
+    this.loadingRuntime = null;
+    const streamer = this.startingStreamer;
+    this.startingStreamer = null;
+    if (pending) this.ui.log('info', `abandoning pending hosted work: ${reason}`);
+    abort?.abort();
+    this.quietly('dispose pending runtime', () => loading?.dispose());
+    this.quietly('stop pending streamer', () => streamer?.stop());
+  }
+
+  /** Run one cleanup step; a throwing step is logged and never prevents the following ones. */
+  private quietly(what: string, step: () => unknown): void {
+    try {
+      step();
+    } catch (error) {
+      this.ui.log('warn', `${what} failed: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Stop streaming and release the composite surface and overlay hook; optionally dispose the
+   * runtime too. Every step is isolated, so a runtime whose stop() throws still gets disposed.
+   */
+  private async releaseHostResources(runtime: RuntimeAdapter | null, disposeRuntime: boolean): Promise<void> {
+    this.hosting = false;
+    const streamer = this.streamer;
+    this.streamer = null;
+    const composite = this.composite;
+    this.composite = null;
+    this.quietly('stop streamer', () => streamer?.stop());
+    this.quietly('stop composite', () => composite?.stop());
+    this.quietly('clear overlay', () => runtime?.setOverlay?.(null));
+    try {
+      await runtime?.stop();
+    } catch (error) {
+      this.ui.log('warn', `runtime stop failed: ${(error as Error).message}`);
+    }
+    if (disposeRuntime) {
+      this.quietly('dispose runtime', () => runtime?.dispose());
+      if (this.runtime === runtime) this.runtime = null;
+    }
+    // Only the canvas this host showed: a guest viewer created meanwhile owns displayCanvas now.
+    if (this.displayCanvas === this.hostCanvas) this.displayCanvas = null;
+    this.hostCanvas = null;
+  }
+
+  /**
+   * Hosting this client was elected for cannot work (game data, runtime start or encoder boot
+   * failed). Release everything it created and, for hosted ("Play") sessions, give the host
+   * capability back and reconnect so the server elects the next eligible participant. Work that
+   * was already abandoned is ignored: it must not release a replacement session.
+   */
+  private async failHosting(gen: number, title: string, error: unknown, cause: 'load' | 'start'): Promise<void> {
+    if (!this.isCurrent(gen)) return;
+    const message = hostedErrorText(error);
+    const hosted = this.hosted;
+    const conn = this.conn;
+    this.ui.log('error', `${cause === 'load' ? 'hosted game load' : 'hosting'} failed: ${message}`);
+    // Claim the failure: nothing started under this generation may continue.
+    this.abandonHostWork('hosting failed');
+    await this.releaseHostResources(this.runtime, hosted !== null);
+    // Disposed, or the connection was closed for good / replaced while the cleanup awaited: this
+    // failure is stale and must neither reconnect nor touch the user-visible state.
+    if (this.disposed || this.conn !== conn) return;
+    if (hosted === null) {
+      // Manual diagnostic mode (picked folder / fixture): the user chose this runtime; keep it.
+      this.ui.showMessage(title, [message], 'warn');
+      return;
+    }
+    // A newer session (retry) owns hello now.
+    if (this.hosted !== hosted) return;
+    this.hostFailure = message;
+    this.hosted = null;
+    this.hello = { hasRuntime: false };
+    this.ui.showMessage(title, [message, 'Another player will be asked to host.'], 'warn');
+    this.connect();
+  }
+
+  private async startHosting(runtime: RuntimeAdapter, gen: number): Promise<void> {
     const ctx = this.audioContext;
-    if (ctx === null) return;
-    this.viewer?.dispose();
-    this.viewer = null;
-
-    let display = runtime.getCanvas();
-    if (runtime.setOverlay !== undefined) {
-      // The runtime paints crosshairs itself, on its own canvas, via the hook.
-      runtime.setOverlay(this.overlay.paint);
-    } else {
-      this.composite = new CompositeSurface(display, this.overlay.paint);
-      this.composite.start();
-      display = this.composite.canvas;
-    }
-    this.displayCanvas = display;
-    this.gameSize = { width: runtime.info.width, height: runtime.info.height };
-    this.ui.mount(display);
-    this.overlay.setActive(1, true);
-
-    const statusSource = runtime as RuntimeAdapter & {
-      onStatus?: (listener: (text: string) => void) => (() => void) | void;
-    };
-    const unsubStatus =
-      typeof statusSource.onStatus === 'function'
-        ? statusSource.onStatus((text) => {
-            this.ui.showMessage('Starting game', [text]);
-            this.ui.log('info', `runtime: ${text}`);
-          })
-        : undefined;
-    try {
-      await runtime.start();
-    } catch (error) {
-      if (typeof unsubStatus === 'function') unsubStatus();
-      this.composite?.stop();
-      this.composite = null;
-      runtime.setOverlay?.(null);
-      await runtime.stop().catch(() => undefined);
-      this.ui.showMessage('Cannot start runtime', [(error as Error).message], 'warn');
-      this.ui.log('error', `runtime start failed: ${(error as Error).message}`);
+    if (ctx === null) {
+      await this.failHosting(gen, 'Cannot host the stream', new Error('Audio is unavailable in this page.'), 'start');
       return;
     }
-    if (typeof unsubStatus === 'function') unsubStatus();
-
-    const streamer = new HostStreamer({
-      canvas: display,
-      audioContext: ctx,
-      audioNode: runtime.getAudioNode(),
-      send: (frame) => this.conn?.send(frame) ?? false,
-      bufferedAmount: () => this.conn?.bufferedAmount ?? 0,
-      log: (level, message) => this.ui.log(level, message),
-      beforeCapture: () => this.composite?.draw(),
-    });
+    // Anything below can throw (runtime hooks, canvas/audio setup, the streamer constructor). All of
+    // it sits inside one failure boundary, so a throw can never leave a started runtime or a
+    // running composite behind with the room still waiting on this host.
+    let title = 'Cannot start runtime';
+    let unsubscribe = (): void => undefined;
+    let streamer: HostStreamer | null = null;
     try {
-      await streamer.start();
+      this.viewer?.dispose();
+      this.viewer = null;
+
+      let display = runtime.getCanvas();
+      if (runtime.setOverlay !== undefined) {
+        // The runtime paints crosshairs itself, on its own canvas, via the hook.
+        runtime.setOverlay(this.overlay.paint);
+      } else {
+        this.composite = new CompositeSurface(display, this.overlay.paint);
+        this.composite.start();
+        display = this.composite.canvas;
+      }
+      this.displayCanvas = display;
+      this.hostCanvas = display;
+      this.gameSize = { width: runtime.info.width, height: runtime.info.height };
+      this.ui.mount(display);
+      this.overlay.setActive(1, true);
+
+      const statusSource = runtime as RuntimeAdapter & {
+        onStatus?: (listener: (text: string) => void) => (() => void) | void;
+      };
+      const unsubStatus =
+        typeof statusSource.onStatus === 'function'
+          ? statusSource.onStatus((text) => {
+              if (!this.isCurrent(gen)) return;
+              this.ui.showMessage('Starting game', [text]);
+              this.ui.log('info', `runtime: ${text}`);
+            })
+          : undefined;
+      unsubscribe = (): void => {
+        if (typeof unsubStatus === 'function') this.quietly('unsubscribe status', unsubStatus);
+      };
+      try {
+        await runtime.start();
+      } catch (error) {
+        unsubscribe();
+        if (!this.isCurrent(gen)) {
+          await this.releaseHostResources(runtime, false);
+          return;
+        }
+        await this.failHosting(gen, 'Cannot start runtime', error, 'start');
+        return;
+      }
+      unsubscribe();
+      if (!this.isCurrent(gen)) {
+        // Abandoned while the runtime was starting: do not boot encoders for it.
+        await this.releaseHostResources(runtime, false);
+        return;
+      }
+
+      title = 'Cannot host the stream';
+      streamer = new HostStreamer({
+        canvas: display,
+        audioContext: ctx,
+        audioNode: runtime.getAudioNode(),
+        send: (frame) => this.conn?.send(frame) ?? false,
+        bufferedAmount: () => this.conn?.bufferedAmount ?? 0,
+        log: (level, message) => this.ui.log(level, message),
+        beforeCapture: () => this.composite?.draw(),
+      });
+      const booting = streamer;
+      this.startingStreamer = booting;
+      try {
+        await booting.start();
+      } catch (error) {
+        this.quietly('stop streamer', () => booting.stop());
+        if (this.startingStreamer === booting) this.startingStreamer = null;
+        if (!this.isCurrent(gen)) {
+          await this.releaseHostResources(runtime, false);
+          return;
+        }
+        await this.failHosting(gen, 'Cannot host the stream', error, 'start');
+        return;
+      }
+      if (this.startingStreamer === booting) this.startingStreamer = null;
+      if (!this.isCurrent(gen)) {
+        // Abandoned while the encoders were booting: shut them down again.
+        this.quietly('stop streamer', () => booting.stop());
+        await this.releaseHostResources(runtime, false);
+        return;
+      }
+      this.streamer = booting;
+      this.hosting = true;
+      this.ui.hideOverlay();
+      this.ui.log('info', `hosting ${runtime.info.label}`);
     } catch (error) {
-      streamer.stop();
-      await runtime.stop();
-      this.ui.showMessage('Cannot host the stream', [(error as Error).message], 'warn');
-      this.ui.log('error', `hosting failed: ${(error as Error).message}`);
-      return;
+      // Unexpected throw outside the start()/streamer.start() handlers above.
+      unsubscribe();
+      const orphan = streamer;
+      if (orphan !== null) {
+        this.quietly('stop streamer', () => orphan.stop());
+        if (this.startingStreamer === orphan) this.startingStreamer = null;
+      }
+      if (!this.isCurrent(gen)) {
+        await this.releaseHostResources(runtime, false);
+        return;
+      }
+      await this.failHosting(gen, title, error, 'start');
     }
-    this.streamer = streamer;
-    this.hosting = true;
-    this.ui.hideOverlay();
-    this.ui.log('info', `hosting ${runtime.info.label}`);
   }
 
   private async stopHosting(): Promise<void> {
-    this.hosting = false;
-    this.streamer?.stop();
-    this.streamer = null;
-    this.composite?.stop();
-    this.composite = null;
-    this.runtime?.setOverlay?.(null);
-    await this.runtime?.stop();
-    this.displayCanvas = null;
+    await this.releaseHostResources(this.runtime, false);
     this.ui.log('info', 'stopped hosting');
   }
 
@@ -428,7 +690,118 @@ export class App {
   }
 
   private showWaiting(text: string): void {
-    this.ui.showMessage('Waiting', [text]);
+    const failure = this.hostFailure;
+    if (failure === null) {
+      this.ui.showMessage('Waiting', [text]);
+      return;
+    }
+    this.ui.showCard((card) => {
+      const h = document.createElement('h1');
+      h.textContent = 'Waiting';
+      const p = document.createElement('p');
+      p.textContent = text;
+      const warn = document.createElement('p');
+      warn.className = 'warnline';
+      warn.textContent = `This browser could not load the game: ${failure}`;
+      const retry = document.createElement('button');
+      retry.className = 'secondary';
+      retry.textContent = 'Try hosting again';
+      retry.addEventListener('click', () => this.retryHosting());
+      card.append(h, p, warn, retry);
+    });
+  }
+
+  // ---- hosted game data -----------------------------------------------------------------
+
+  /** Download (or restore from cache) the game data and load it into a fresh runtime. Only the elected host gets here. */
+  private async loadHostedRuntime(hosted: { loader: HostedGameLoader; option: RuntimeOption }, gen: number): Promise<void> {
+    if (!this.isCurrent(gen)) return;
+    const ctx = this.audioContext;
+    if (ctx === null) {
+      await this.failHosting(gen, 'Could not load the game', new Error('Audio is unavailable in this page.'), 'load');
+      return;
+    }
+    const abort = new AbortController();
+    this.downloadAbort = abort;
+    this.progressView = null;
+    let runtime: RuntimeAdapter | null = null;
+    let created: RuntimeAdapter | null = null; // never reset: identifies loadingRuntime in finally
+    try {
+      this.ui.showMessage('Preparing the game', ['You are the host. Getting the game data…']);
+      this.ui.log('info', 'elected host: loading hosted game data');
+      const { source, stats } = await hosted.loader.load((p) => {
+        if (this.isCurrent(gen)) this.showDownloadProgress(p);
+      }, abort.signal);
+      // Abandoned while downloading: create nothing.
+      if (!this.isCurrent(gen) || abort.signal.aborted) return;
+      this.ui.log(
+        'info',
+        `game data ready: ${Math.round(stats.downloadedBytes / MB)} MB downloaded, ${Math.round(stats.cachedBytes / MB)} MB from the browser cache`,
+      );
+      if (stats.cacheEvicted > 0) this.ui.log('warn', `${stats.cacheEvicted} cached file(s) failed verification and were downloaded again`);
+      if (stats.cacheNote !== null) this.ui.log('warn', `game data not cached: ${stats.cacheNote}`);
+      this.ui.showMessage('Loading', [`Loading ${hosted.option.label}…`]);
+      runtime = created = hosted.option.create();
+      this.loadingRuntime = runtime;
+      await runtime.load(source, { audioContext: ctx });
+      if (!this.isCurrent(gen) || this.loadingRuntime !== runtime) {
+        // Abandoned while loading (abandonHostWork already disposed it; dispose is idempotent).
+        runtime.dispose();
+        runtime = null;
+        return;
+      }
+      this.loadingRuntime = null;
+      this.runtime = runtime;
+      runtime = null; // installed: owned by this.runtime from here on
+      this.hostFailure = null;
+    } catch (error) {
+      this.quietly('dispose runtime', () => runtime?.dispose());
+      runtime = null;
+      // Quiet only if this work was really cancelled (our signal fired / generation moved on). An
+      // 'aborted' error raised while the work is still current is a failure like any other.
+      if (!this.isCurrent(gen) || abort.signal.aborted) return;
+      await this.failHosting(gen, 'Could not load the game', error, 'load');
+    } finally {
+      if (this.downloadAbort === abort) this.downloadAbort = null;
+      if (created !== null && this.loadingRuntime === created) this.loadingRuntime = null;
+      if (this.isCurrent(gen)) this.progressView = null;
+    }
+  }
+
+  private retryHosting(): void {
+    const original = runtimeOptions().find((o) => o.id === 'original');
+    if (original === undefined || !original.available) return;
+    this.hostFailure = null;
+    this.hosted = { loader: new HostedGameLoader(), option: original };
+    this.hello = { hasRuntime: true, runtimeLabel: original.label };
+    this.ui.showMessage('Connecting', ['Rejoining the room…']);
+    this.connect();
+  }
+
+  private showDownloadProgress(p: DownloadProgress): void {
+    const nowMs = performance.now();
+    const finished = p.filesDone === p.filesTotal;
+    if (!finished && nowMs - this.lastProgressPaint < 100) return;
+    this.lastProgressPaint = nowMs;
+    if (this.progressView === null || !this.progressView.card.isConnected) {
+      this.ui.showCard((card) => {
+        const h = document.createElement('h1');
+        h.textContent = 'Getting the game ready';
+        const text = document.createElement('p');
+        const bar = document.createElement('progress');
+        bar.max = 1;
+        const file = document.createElement('small');
+        card.append(h, text, bar, file);
+        this.progressView = { card, bar, text, file };
+      });
+    }
+    const view = this.progressView!;
+    const fromCache = p.cachedBytes > 0 && p.cachedBytes >= p.bytesTotal;
+    view.bar.value = p.bytesTotal > 0 ? Math.min(1, p.bytesDone / p.bytesTotal) : 0;
+    view.text.textContent =
+      `${fromCache ? 'Loading game data from this browser’s cache' : 'Downloading game data (first launch only)'}: ` +
+      `${Math.round(p.bytesDone / MB)} of ${Math.round(p.bytesTotal / MB)} MB, ${p.filesDone} of ${p.filesTotal} files`;
+    view.file.textContent = p.currentFile ?? '';
   }
 
   // ---- input ----------------------------------------------------------------------------
@@ -519,6 +892,7 @@ export class App {
     if (this.disposed) return;
     this.disposed = true;
     if (this.statsTimer !== null) clearInterval(this.statsTimer);
+    this.abandonHostWork('app disposed');
     this.input.detach();
     this.conn?.close();
     this.streamer?.stop();
@@ -530,4 +904,14 @@ export class App {
     this.session?.dispose();
     void this.audioContext?.close().catch(() => undefined);
   }
+}
+
+function hostedErrorText(error: unknown): string {
+  if (error instanceof HostedAssetsError) {
+    if (error.code === 'not-configured') {
+      return 'This server has no hosted game data. The administrator must configure it, or use the development options.';
+    }
+    return error.message;
+  }
+  return (error as Error).message;
 }
