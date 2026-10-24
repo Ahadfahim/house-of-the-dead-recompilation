@@ -2,15 +2,19 @@ import type { AssetManifestFile } from '@hod1/shared';
 
 /**
  * Versioned browser cache for verified game files. Entries are only ever written after the size
- * and SHA-256 were checked, and are keyed by manifest version, so a re-prepared pack never mixes
- * with old files. Caching is best effort: any failure (no Cache API, blocked storage, quota)
- * degrades to "download again next time" and never fails the launch.
+ * and SHA-256 were checked, and are keyed by manifest version and content hash, so a re-prepared
+ * pack never mixes with old files. The cache is not trusted on read: the downloader re-hashes every
+ * cached file and evicts the entry on a mismatch (same-size corruption included). Caching is best
+ * effort: any failure (no Cache API, blocked storage, quota) degrades to "download again next time"
+ * and never fails the launch.
  */
 export interface AssetCache {
   /** A previously stored file, or null (also when the stored copy has the wrong size). */
   get(version: string, file: AssetManifestFile): Promise<Blob | null>;
   /** Store a verified file. Returns false when it was not stored. */
   put(version: string, file: AssetManifestFile, blob: Blob): Promise<boolean>;
+  /** Evict one entry (a copy that failed its integrity check). Best effort; never throws. */
+  delete(version: string, file: AssetManifestFile): Promise<void>;
   /** Before downloading `bytes` for `version`: drop stale versions, and say whether caching is possible. */
   prepare(version: string, bytes: number): Promise<CacheStatus>;
   /** Why caching is off, once it is. */
@@ -25,8 +29,8 @@ export interface CacheStatus {
 export const CACHE_PREFIX = 'hod1-assets-';
 const KEY_ORIGIN = 'https://hod1-assets.invalid';
 
-function cacheKey(version: string, path: string): string {
-  return `${KEY_ORIGIN}/${version}/${path.split('/').map(encodeURIComponent).join('/')}`;
+function cacheKey(version: string, file: AssetManifestFile): string {
+  return `${KEY_ORIGIN}/${version}/${file.sha256}/${file.path.split('/').map(encodeURIComponent).join('/')}`;
 }
 
 export interface StorageEstimator {
@@ -96,14 +100,23 @@ export class CacheStorageAssetCache implements AssetCache {
     if (this.reason !== null) return null;
     try {
       const cache = await this.storage.open(CACHE_PREFIX + version);
-      const response = await cache.match(cacheKey(version, file.path));
+      const response = await cache.match(cacheKey(version, file));
       if (response === undefined) return null;
       const blob = await response.blob();
       if (blob.size === file.size) return blob;
-      await cache.delete(cacheKey(version, file.path));
+      await cache.delete(cacheKey(version, file));
       return null;
     } catch {
       return null;
+    }
+  }
+
+  async delete(version: string, file: AssetManifestFile): Promise<void> {
+    try {
+      const cache = await this.storage.open(CACHE_PREFIX + version);
+      await cache.delete(cacheKey(version, file));
+    } catch {
+      // A failed eviction is harmless: the refetched copy overwrites the entry.
     }
   }
 
@@ -112,7 +125,7 @@ export class CacheStorageAssetCache implements AssetCache {
     try {
       const cache = await this.storage.open(CACHE_PREFIX + version);
       await cache.put(
-        cacheKey(version, file.path),
+        cacheKey(version, file),
         new Response(blob, { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(file.size) } }),
       );
       return true;
@@ -136,6 +149,11 @@ export class MemoryAssetCache implements AssetCache {
   quotaBytes = Number.POSITIVE_INFINITY;
   private held = 0;
 
+  /** The key an entry lives under, for tests that plant or inspect entries. */
+  static key(version: string, file: AssetManifestFile): string {
+    return `${version}/${file.sha256}/${file.path}`;
+  }
+
   async prepare(version: string): Promise<CacheStatus> {
     for (const key of [...this.entries.keys()]) {
       if (!key.startsWith(`${version}/`)) {
@@ -147,18 +165,27 @@ export class MemoryAssetCache implements AssetCache {
   }
 
   async get(version: string, file: AssetManifestFile): Promise<Blob | null> {
-    const blob = this.entries.get(`${version}/${file.path}`);
+    const blob = this.entries.get(MemoryAssetCache.key(version, file));
     return blob !== undefined && blob.size === file.size ? blob : null;
+  }
+
+  async delete(version: string, file: AssetManifestFile): Promise<void> {
+    const key = MemoryAssetCache.key(version, file);
+    const blob = this.entries.get(key);
+    if (blob !== undefined) this.held -= blob.size;
+    this.entries.delete(key);
   }
 
   async put(version: string, file: AssetManifestFile, blob: Blob): Promise<boolean> {
     if (this.disabledReason !== null) return false;
-    if (this.held + blob.size > this.quotaBytes) {
+    if (this.held + blob.size - (this.entries.get(MemoryAssetCache.key(version, file))?.size ?? 0) > this.quotaBytes) {
       this.disabledReason = 'browser storage quota exceeded; continuing without caching';
       return false;
     }
-    this.held += blob.size;
-    this.entries.set(`${version}/${file.path}`, blob);
+    const key = MemoryAssetCache.key(version, file);
+    const replaced = this.entries.get(key)?.size ?? 0;
+    this.held += blob.size - replaced;
+    this.entries.set(key, blob);
     return true;
   }
 }
