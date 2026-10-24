@@ -5,7 +5,7 @@
 //
 // It proves TRANSPORT only (host encode -> server -> guest decode, input relay, reconnect). It
 // says nothing about the original game, and it never runs inside Discord. It starts its own
-// loopback server (INSECURE dev mode, free port) and two separate installed-Chrome processes with
+// loopback server (INSECURE dev mode, free port) and three separate installed-Chrome processes with
 // throwaway profiles, drives them over the Chrome DevTools Protocol (no new dependencies: it uses
 // the `ws` package the server already depends on), and stops only what it started.
 //
@@ -484,7 +484,7 @@ async function main() {
   const guestBrowser = new Browser('guest', chromePath);
   state.browsers.push(guestBrowser);
   const guest = await guestBrowser.connect();
-  log(`two separate Chrome processes: ${hostBrowser.version} (pid ${hostBrowser.proc.pid}), ${guestBrowser.version} (pid ${guestBrowser.proc.pid})`);
+  log(`initial two Chrome processes: ${hostBrowser.version} (pid ${hostBrowser.proc.pid}), ${guestBrowser.version} (pid ${guestBrowser.proc.pid})`);
   // -- host starts the fixture ---------------------------------------------------------------
   await host.goto(urlFor('alice', 'Alice'));
   const hasCodecs = await host.eval(`typeof VideoEncoder === 'function' && typeof AudioEncoder === 'function' && typeof VideoDecoder === 'function'`);
@@ -515,20 +515,39 @@ async function main() {
   assertResources('baseline host', baseline.host, { VideoEncoder: 1, AudioContext: 1, WebSocket: 1, VideoDecoder: 0 });
   assertResources('baseline guest', baseline.guest, { VideoDecoder: 1, AudioContext: 1, WebSocket: 1, VideoEncoder: 0 });
 
+  // -- a held input with direct promotion into slot 2 -----------------------------------------
+  const promotedBrowser = new Browser('promoted', chromePath);
+  state.browsers.push(promotedBrowser);
+  const promoted = await promotedBrowser.connect();
+  await promoted.goto(urlFor('carol', 'Carol'));
+  await until(() => promoted.clickButton('Join without a runtime'), 15000, 'spectator join button');
+  await until(async () => (await ui(promoted)).role === 'Spectator', 15000, 'third client spectator role');
+  check('third client starts as spectator while slot 2 is occupied', (await ui(promoted)).role === 'Spectator');
+
+  log('--- guest departure while holding trigger: promote spectator directly into slot 2');
+  await host.eval('window.__acc.watchRuntime(); window.__acc.inputs.length = 0');
+  const heldRect = await guest.eval('window.__acc.pictureRect()');
+  const heldX = heldRect.left + heldRect.width * 0.25;
+  const heldY = heldRect.top + heldRect.height * 0.75;
+  await guest.mouse('mouseMoved', heldX, heldY);
+  await guest.mouse('mousePressed', heldX, heldY, { button: 'left', buttons: 1, clickCount: 1 });
+  await until(async () => (await host.eval('window.__acc.inputs')).some((i) => i.slot === 2 && i.trigger), 3000, 'held guest trigger before departure');
+  await guest.goto('about:blank');
+  await until(async () => (await ui(promoted)).role === 'Guest · Player 2', 5000, 'spectator promoted to slot 2');
+  await until(async () => (await host.eval('window.__acc.inputs')).some((i) => i.slot === 2 && !i.trigger), 3000, 'host to neutralize slot 2 after owner changes');
+  check('slot-2 owner change releases departed guest trigger', true, 'host received neutral slot 2 input while Carol was promoted');
+  await promoted.goto('about:blank');
+  await guest.goto(urlFor('bob', 'Bob'));
+  await until(() => guest.clickButton('Join without a runtime'), 15000, 'guest rejoin button after slot promotion');
+  await until(async () => (await ui(guest)).role === 'Guest · Player 2', 15000, 'original guest regains slot 2');
+  check('original guest regains slot 2 after promoted client leaves', (await ui(guest)).role === 'Guest · Player 2');
+
   // -- guest reconnect (socket drop, automatic) ------------------------------------------------
   log('--- guest reconnect: dropping the guest WebSocket (simulated network failure)');
   const gCreated0 = await guest.eval('window.__acc.createdCounts()');
   await host.eval('window.__acc.watchRuntime(); window.__acc.inputs.length = 0');
-  const gr = await guest.eval('window.__acc.pictureRect()');
-  const gx = gr.left + gr.width * 0.25;
-  const gy = gr.top + gr.height * 0.75;
-  await guest.mouse('mouseMoved', gx, gy);
-  await guest.mouse('mousePressed', gx, gy, { button: 'left', buttons: 1, clickCount: 1 });
-  await until(async () => (await host.eval('window.__acc.inputs')).some((i) => i.slot === 2 && i.trigger), 3000, 'held guest trigger to reach host');
   const dropped = await guest.eval('window.__acc.dropWs()');
   check('guest: socket was open and dropped', dropped === 1, `dropped=${dropped}`);
-  await until(async () => (await host.eval('window.__acc.inputs')).some((i) => i.slot === 2 && !i.trigger), 3000, 'host runtime to release departed guest trigger');
-  check('guest disconnect resets held trigger in host fixture', true, 'host runtime received neutral slot 2 input after roster departure');
   await until(async () => (await guest.eval('window.__acc.objs.WebSocket.length')) > gCreated0.WebSocket, 15000, 'guest new socket');
   await until(async () => { const u = await ui(guest); return u.status === 'connected' && u.role === 'Guest · Player 2'; }, 20000, 'guest reconnected as slot 2');
   check('guest reconnect: back as Guest · Player 2', true, 'status=connected');

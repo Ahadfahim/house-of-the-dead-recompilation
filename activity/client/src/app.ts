@@ -237,11 +237,13 @@ export class App {
       case MessageType.Roster: {
         const body = decodeJsonPayload(message);
         if (!isRosterPayload(body)) return;
-        const previousSlots = new Set(this.roster?.members.map((m) => m.slot).filter((slot) => slot === 2) ?? []);
+        const previousGuestId = this.roster?.members.find((m) => m.slot === 2)?.userId ?? null;
         this.roster = body;
         // Input is stateful in the runtime. If the guest disappears while holding
-        // a button, there can be no pointer/key release frame from that client.
-        if (this.hosting && previousSlots.has(2) && !body.members.some((m) => m.slot === 2)) {
+        // a button, there can be no pointer/key release frame from that client. A
+        // spectator may be promoted directly into slot 2 in the same roster update.
+        const nextGuestId = body.members.find((m) => m.slot === 2)?.userId ?? null;
+        if (this.hosting && previousGuestId !== null && nextGuestId !== previousGuestId) {
           this.runtime?.setInput(2, { ...NEUTRAL_INPUT });
           this.overlay.setInput(2, { ...NEUTRAL_INPUT });
         }
