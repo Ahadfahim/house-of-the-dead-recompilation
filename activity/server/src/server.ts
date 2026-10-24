@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer } from 'ws';
-import { HEADER_SIZE, MAX_PAYLOAD_BYTES } from '@hod1/shared';
+import { HEADER_SIZE } from '@hod1/shared';
 import { createApp } from './app';
 import { authenticateUpgrade } from './auth';
 import type { ServerConfig } from './config';
@@ -54,6 +54,7 @@ export async function startServer(config: ServerConfig, deps: ServerDeps = {}): 
 
   const hub = new RoomHub({
     backpressure: config.backpressure,
+    media: config.media,
     maxRooms: config.maxRooms,
     maxRoomMembers: config.maxRoomMembers,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
@@ -64,7 +65,10 @@ export async function startServer(config: ServerConfig, deps: ServerDeps = {}): 
   const replay = new TicketReplayGuard();
   const app = createApp({ config, fetchImpl, now, logger });
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES + HEADER_SIZE });
+  // ws rejects (1009) any frame above this before buffering it, for every socket including non-hosts.
+  const { maxVideoChunkBytes, maxAudioChunkBytes, maxConfigBytes } = config.media;
+  const maxFramePayload = Math.max(maxVideoChunkBytes, maxAudioChunkBytes, maxConfigBytes);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: maxFramePayload + HEADER_SIZE });
 
   httpServer.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy());

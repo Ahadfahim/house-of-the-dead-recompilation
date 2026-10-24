@@ -11,6 +11,7 @@ import {
   type FetchLike,
 } from './discord';
 import type { Logger } from './logger';
+import { RateLimiter } from './ratelimit';
 import { issueTicket } from './ticket';
 
 export interface AppDeps {
@@ -34,6 +35,20 @@ export function createApp(deps: AppDeps): express.Express {
     next();
   });
 
+  // Admission endpoints reach Discord on every call, so throttle them before any outbound request.
+  // The key is the socket peer: X-Forwarded-For is client-controlled and is deliberately not trusted.
+  const ipLimiter = new RateLimiter(config.admissionRatePerMinute, 60_000);
+  const globalLimiter = new RateLimiter(config.admissionRatePerMinute * 10, 60_000);
+  const userLimiter = new RateLimiter(Math.max(5, Math.ceil(config.admissionRatePerMinute / 2)), 60_000);
+  const throttle = (req: Request, _res: Response, next: NextFunction): void => {
+    const t = now();
+    if (!ipLimiter.allow(req.socket.remoteAddress ?? 'unknown', t) || !globalLimiter.allow('all', t)) {
+      next(new AdmissionError(429, 'rate_limited', 'Too many requests'));
+      return;
+    }
+    next();
+  };
+
   const api = express.Router();
   api.use((_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -46,7 +61,7 @@ export function createApp(deps: AppDeps): express.Express {
   });
 
   // Exchange the OAuth code for an access token. Only this server holds the client secret.
-  api.post('/token', async (req: Request, res: Response) => {
+  api.post('/token', throttle, async (req: Request, res: Response) => {
     if (config.discord === null) throw new AdmissionError(503, 'discord_not_configured', 'Discord credentials are not configured');
     const code = asString((req.body as Record<string, unknown> | undefined)?.code, 512);
     if (code === null) throw new AdmissionError(400, 'bad_request', 'Missing code');
@@ -55,7 +70,7 @@ export function createApp(deps: AppDeps): express.Express {
   });
 
   // Verify identity and instance membership, then mint a short-lived single-use WS ticket.
-  api.post('/session', async (req: Request, res: Response) => {
+  api.post('/session', throttle, async (req: Request, res: Response) => {
     if (config.discord === null) throw new AdmissionError(503, 'discord_not_configured', 'Discord credentials are not configured');
     const body = (req.body ?? {}) as Record<string, unknown>;
     const accessToken = asString(body.access_token, 2048);
@@ -63,7 +78,8 @@ export function createApp(deps: AppDeps): express.Express {
     if (accessToken === null || instanceId === null || !INSTANCE_ID_PATTERN.test(instanceId)) {
       throw new AdmissionError(400, 'bad_request', 'Missing or malformed access_token / instance_id');
     }
-    const user = await fetchDiscordUser(fetchImpl, config.discordApiBase, accessToken);
+    const user = await fetchDiscordUser(fetchImpl, config.discordApiBase, config.discord.clientId, accessToken);
+    if (!userLimiter.allow(user.id, now())) throw new AdmissionError(429, 'rate_limited', 'Too many requests');
     await assertInstanceMembership(fetchImpl, config.discordApiBase, config.discord, instanceId, user.id);
     const { ticket, claims } = issueTicket(
       config.ticketSecret,

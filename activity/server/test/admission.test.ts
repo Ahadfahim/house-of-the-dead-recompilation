@@ -15,7 +15,7 @@ const TICKET_SECRET = 't'.repeat(32);
 
 interface World {
   codes: Record<string, string>;
-  tokens: Record<string, { id: string; username: string; global_name?: string; avatar?: string }>;
+  tokens: Record<string, { id: string; username: string; global_name?: string; avatar?: string; app?: string }>;
   instances: Record<string, { application_id?: string; instance_id?: string; users: string[] }>;
 }
 
@@ -25,9 +25,13 @@ const world = (): World => ({
     'tok-alice': { id: '1000000000000001', username: 'alice', global_name: 'Alice A', avatar: 'abc123' },
     'tok-bob': { id: '1000000000000002', username: 'bob' },
     'tok-mallory': { id: '1000000000000099', username: 'mallory' },
+    // A genuine token for a real participant, but issued to a different Discord application.
+    'tok-foreign-app': { id: '1000000000000001', username: 'alice', app: '999999999999999999' },
   },
   instances: {
     'i-good': { application_id: APP, instance_id: 'i-good', users: ['1000000000000001', '1000000000000002'] },
+    'i-no-ids': { users: ['1000000000000001'] },
+    'i-other-id': { application_id: APP, instance_id: 'someone-else', users: ['1000000000000001'] },
     'i-foreign': { application_id: '999999999999999999', instance_id: 'i-foreign', users: ['1000000000000001'] },
   },
 });
@@ -50,9 +54,10 @@ function fakeDiscord(w: World): { fetch: FetchLike; calls: { url: string; init?:
       }
       return json(400, { error: 'invalid_grant' });
     }
-    if (url.pathname === '/api/v10/users/@me') {
-      const user = w.tokens[(headers.get('Authorization') ?? '').replace(/^Bearer /, '')];
-      return user === undefined ? json(401, { message: '401: Unauthorized' }) : json(200, user);
+    if (url.pathname === '/api/v10/oauth2/@me') {
+      const { app, ...user } = w.tokens[(headers.get('Authorization') ?? '').replace(/^Bearer /, '')] ?? {};
+      if (user.id === undefined) return json(401, { message: '401: Unauthorized' });
+      return json(200, { application: { id: app ?? APP, name: 'hod1' }, scopes: ['identify'], expires: '2099-01-01T00:00:00.000000+00:00', user });
     }
     const match = /^\/api\/v10\/applications\/([^/]+)\/activity-instances\/([^/]+)$/.exec(url.pathname);
     if (match !== null) {
@@ -124,6 +129,11 @@ describe('configuration', () => {
   it('requires Discord credentials outside dev mode', () => {
     expect(() => loadConfig({})).toThrowError(ConfigError);
     expect(() => loadConfig({ DISCORD_CLIENT_ID: APP })).toThrowError(/DISCORD_CLIENT_SECRET, DISCORD_BOT_TOKEN/);
+  });
+
+  it('refuses dev mode when any Discord credential is configured', () => {
+    expect(() => loadConfig(prodEnv({ HOD1_DEV: '1' }))).toThrowError(/credentials/);
+    expect(() => loadConfig({ HOD1_DEV: '1', DISCORD_CLIENT_ID: APP })).toThrowError(ConfigError);
   });
 
   it('refuses dev mode unless listening on localhost', () => {
@@ -220,6 +230,53 @@ describe('session admission with mocked Discord', () => {
     const result = await session('tok-alice', 'i-foreign');
     expect(result.status).toBe(403);
     expect(result.body.error).toBe('wrong_application');
+  });
+
+  it('rejects an access token issued to another Discord application without any instance lookup', async () => {
+    const result = await session('tok-foreign-app', 'i-good');
+    expect(result.status).toBe(401);
+    expect(result.body.error).toBe('wrong_application');
+    expect(result.body.ticket).toBeUndefined();
+    expect(discord.calls.some((c) => c.url.includes('activity-instances'))).toBe(false);
+  });
+
+  it('requires the instance response to state this application and this instance', async () => {
+    for (const id of ['i-no-ids', 'i-other-id']) {
+      const result = await session('tok-alice', id);
+      expect(result.status).toBe(403);
+      expect(result.body.ticket).toBeUndefined();
+    }
+  });
+
+  it.each(['.', '..', '...'])('rejects the dot-only instance ID %j before any Discord request', async (id) => {
+    const result = await session('tok-alice', id);
+    expect(result.status).toBe(400);
+    expect(discord.calls).toHaveLength(0);
+  });
+
+  it('throttles admission bursts per client with 429 and stops calling Discord', async () => {
+    const limit = config.admissionRatePerMinute;
+    for (let i = 0; i < limit; i++) expect((await session('tok-unknown', 'i-good')).status).toBe(401);
+    const callsBefore = discord.calls.length;
+    const limited = await session('tok-alice', 'i-good');
+    expect(limited.status).toBe(429);
+    expect(limited.body.error).toBe('rate_limited');
+    expect((await post('/api/token', { code: 'good-code' })).status).toBe(429);
+    expect(discord.calls).toHaveLength(callsBefore);
+    // The window passes: admission works again.
+    clock += 61_000;
+    expect((await session('tok-alice', 'i-good')).status).toBe(200);
+  });
+
+  it('never echoes secrets or tokens in error bodies', async () => {
+    const bodies = [
+      await session('tok-unknown', 'i-good'),
+      await session('tok-foreign-app', 'i-good'),
+      await post('/api/token', { code: 'wrong' }),
+    ].map((r) => JSON.stringify(r.body));
+    for (const body of bodies) {
+      for (const secret of [CLIENT_SECRET, BOT, TICKET_SECRET, 'tok-unknown', 'tok-foreign-app']) expect(body).not.toContain(secret);
+    }
   });
 
   it('rejects a Discord user who is not a participant of the instance', async () => {

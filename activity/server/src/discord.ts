@@ -21,8 +21,11 @@ export interface DiscordUser {
 
 const REQUEST_TIMEOUT_MS = 8000;
 const SNOWFLAKE = /^\d{5,25}$/;
-/** Discord instance IDs are opaque strings; accept a conservative alphabet only. */
-export const INSTANCE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+/**
+ * Discord instance IDs are opaque strings; accept a conservative alphabet only.
+ * Dot-only IDs (`.`, `..`) are refused: URL normalisation would rewrite them into a different path.
+ */
+export const INSTANCE_ID_PATTERN = /^(?!\.+$)[A-Za-z0-9._:-]{1,128}$/;
 
 async function discordFetch(fetchImpl: FetchLike, url: string, init: RequestInit): Promise<Response> {
   try {
@@ -71,23 +74,47 @@ export async function exchangeCode(
   return token;
 }
 
-/** GET /users/@me with the user's access token. */
-export async function fetchDiscordUser(fetchImpl: FetchLike, apiBase: string, accessToken: string): Promise<DiscordUser> {
-  const response = await discordFetch(fetchImpl, `${apiBase}/users/@me`, {
+/**
+ * GET /oauth2/@me with the user's access token (Discord "Get Current Authorization
+ * Information"). Unlike /users/@me it reports which application the token was issued
+ * to, so a token minted for another Discord app is refused.
+ */
+export async function fetchDiscordUser(
+  fetchImpl: FetchLike,
+  apiBase: string,
+  clientId: string,
+  accessToken: string,
+): Promise<DiscordUser> {
+  const response = await discordFetch(fetchImpl, `${apiBase}/oauth2/@me`, {
     headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
   });
   if (response.status === 401 || response.status === 403) {
     throw new AdmissionError(401, 'invalid_token', 'Discord rejected the access token');
   }
-  const json = await readJson(response);
+  const body = await readJson(response);
   if (!response.ok) throw new AdmissionError(502, 'discord_error', `Discord returned HTTP ${response.status}`);
-  const id = json?.id;
+  const application = body?.application;
+  const applicationId =
+    typeof application === 'object' && application !== null ? (application as Record<string, unknown>).id : undefined;
+  if (typeof applicationId !== 'string' || applicationId !== clientId) {
+    throw new AdmissionError(401, 'wrong_application', 'Access token was not issued to this application');
+  }
+  const scopes = body?.scopes;
+  if (!Array.isArray(scopes) || !scopes.includes('identify')) {
+    throw new AdmissionError(401, 'missing_scope', 'Access token lacks the identify scope');
+  }
+  const json = body?.user;
+  if (typeof json !== 'object' || json === null || Array.isArray(json)) {
+    throw new AdmissionError(502, 'discord_error', 'Discord returned no user for the access token');
+  }
+  const user = json as Record<string, unknown>;
+  const id = user.id;
   if (typeof id !== 'string' || !SNOWFLAKE.test(id)) {
     throw new AdmissionError(502, 'discord_error', 'Discord returned an unexpected user object');
   }
-  const globalName = typeof json?.global_name === 'string' && json.global_name !== '' ? json.global_name : null;
-  const username = typeof json?.username === 'string' ? json.username : id;
-  const avatar = typeof json?.avatar === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(json.avatar) ? json.avatar : null;
+  const globalName = typeof user.global_name === 'string' && user.global_name !== '' ? user.global_name : null;
+  const username = typeof user.username === 'string' ? user.username : id;
+  const avatar = typeof user.avatar === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(user.avatar) ? user.avatar : null;
   return { id, name: globalName ?? username, avatar };
 }
 
@@ -117,10 +144,11 @@ export async function assertInstanceMembership(
   }
   const json = await readJson(response);
   if (json === null) throw new AdmissionError(502, 'discord_error', 'Discord returned an unexpected instance object');
-  if (typeof json.application_id === 'string' && json.application_id !== creds.clientId) {
+  // Both fields are documented members of the activity instance object: require them, not just compare if present.
+  if (json.application_id !== creds.clientId) {
     throw new AdmissionError(403, 'wrong_application', 'Instance belongs to another application');
   }
-  if (typeof json.instance_id === 'string' && json.instance_id !== instanceId) {
+  if (json.instance_id !== instanceId) {
     throw new AdmissionError(403, 'wrong_instance', 'Instance ID mismatch');
   }
   const users = json.users;

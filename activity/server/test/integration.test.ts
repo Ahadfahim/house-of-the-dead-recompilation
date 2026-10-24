@@ -204,6 +204,56 @@ describe('DEV mode end-to-end relay', () => {
     expect(server.hub.stats()).toEqual({ rooms: 0, clients: 0 });
   });
 
+  it('refuses dev identities that arrive through a proxy or tunnel to localhost', async () => {
+    const { default: WebSocket } = await import('ws');
+    const attempt = (headers: Record<string, string>): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(url('mallory'), { headers });
+        ws.once('open', () => {
+          ws.close();
+          reject(new Error(`upgrade unexpectedly succeeded with ${JSON.stringify(headers)}`));
+        });
+        ws.once('unexpected-response', (_req, res) => {
+          let body = '';
+          res.on('data', (chunk: Buffer) => (body += chunk.toString()));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        ws.once('error', () => undefined);
+      });
+    const cases: Record<string, string>[] = [
+      { 'X-Forwarded-For': '203.0.113.9' },
+      { Forwarded: 'for=203.0.113.9;proto=https' },
+      { 'CF-Connecting-IP': '203.0.113.9' },
+      { 'X-Real-IP': '203.0.113.9' },
+      { Host: 'abc123.trycloudflare.com' },
+      { Host: 'abc123.ngrok-free.app' },
+    ];
+    for (const headers of cases) {
+      expect(await attempt(headers), JSON.stringify(headers)).toEqual({ status: 403, body: 'dev_mode_loopback_only' });
+    }
+    expect(server.hub.stats().clients).toBe(0);
+  });
+
+  it('keeps the guest in slot 2 when the guest reconnects, and the host seat when the host reconnects', async () => {
+    const host = await join('host', true);
+    const guest = await join('guest', false);
+    const spectator = await join('spec', false);
+    expect(role(guest)).toMatchObject({ role: 'guest', slot: 2 });
+
+    const guestAgain = await join('guest', false);
+    expect((await guest.waitForClose()).code).toBe(CloseCode.Replaced);
+    expect(role(guestAgain)).toMatchObject({ role: 'guest', slot: 2 });
+    await spectator.waitUntil(() => lastRoster(spectator).members.some((m) => m.userId === 'guest' && m.slot === 2), 3000, 'guest roster');
+    expect(lastRoster(spectator).members.find((m) => m.userId === 'spec')).toMatchObject({ role: 'spectator', slot: 0 });
+    expect(spectator.ofType(MessageType.Role)).toHaveLength(1); // the spectator was never promoted
+
+    const hostAgain = await join('host', true);
+    expect((await host.waitForClose()).code).toBe(CloseCode.Replaced);
+    expect(role(hostAgain)).toMatchObject({ role: 'host', slot: 1, hostUserId: 'host' });
+    await guestAgain.waitUntil(() => lastRoster(guestAgain).hostUserId === 'host', 3000, 'roster after host reconnect');
+    expect(guestAgain.ofType(MessageType.Role)).toHaveLength(1); // role unchanged for the guest
+  });
+
   it('rejects malformed frames, bad hellos, and unknown dev identities', async () => {
     const garbage = await TestClient.connect(url('mallory'));
     clients.push(garbage);

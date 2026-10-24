@@ -99,7 +99,8 @@ export function decodeInput(message: Message): InputRecord {
  * The server uses this so a client can never choose its own slot.
  */
 export function stampInputSlot(frame: Uint8Array, slot: number): Uint8Array {
-  const out = frame.slice();
+  // new Uint8Array(typedArray) always copies; Buffer#slice would return a view of the received frame.
+  const out = new Uint8Array(frame);
   out[INPUT_SLOT_FRAME_OFFSET] = slot & 0xff;
   return out;
 }

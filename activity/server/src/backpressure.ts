@@ -5,7 +5,10 @@
  * later delta frame is undecodable for it until the next keyframe. So the policy
  * is per client and stateful:
  *
- *  - keyframes are always forwarded (and clear the "waiting for keyframe" state);
+ *  - keyframes are forwarded (and clear the "waiting for keyframe" state) unless
+ *    the socket buffer is already above half the hard limit; then the keyframe
+ *    is dropped and re-requested, so one capped keyframe can never push a
+ *    draining client over the hard limit;
  *  - when a client's socket buffer is above the drop threshold, delta frames are
  *    dropped, the client is marked as waiting, and the host is asked for a
  *    keyframe (retried at most once per keyframeRetryMs while still waiting);
@@ -68,6 +71,11 @@ export function decideRelay(
     case 'control':
       return { action: 'send', requestKeyframe: false };
     case 'keyframe':
+      if (bufferedAmount > config.hardLimitBytes / 2) {
+        state.needsKeyframe = true;
+        state.droppedVideo++;
+        return { action: 'drop', requestKeyframe: maybeRequest(config, state, now) };
+      }
       state.needsKeyframe = false;
       return { action: 'send', requestKeyframe: false };
     case 'audio':

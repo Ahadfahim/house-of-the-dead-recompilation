@@ -121,13 +121,48 @@ describe('duplicate users and capacity', () => {
     expect(room.list().filter((m) => m.userId === 'a')).toHaveLength(1);
   });
 
-  it('reports a host change when the host reconnects', () => {
+  it('keeps the host seat when the host reconnects, but flags the stream source as changed', () => {
     const room = new Room('r');
     room.join(user('a', true));
     room.join(user('b', true));
     const again = room.join(user('a', true));
     expect(again.replaced).not.toBeNull();
+    // A new connection is a new runtime process: viewers must resync.
     expect(again.hostChanged).toBe(true);
+    expect(room.hostUserId).toBe('a');
+    expect(again.member).toMatchObject({ role: 'host', slot: 1 });
+    expect(room.list().find((m) => m.userId === 'b')).toMatchObject({ role: 'guest', slot: 2 });
+  });
+
+  it('keeps slot 2 when the guest reconnects instead of promoting a spectator', () => {
+    const room = new Room('r');
+    room.join(user('host', true));
+    room.join(user('guest'));
+    room.join(user('spec'));
+    const again = room.join(user('guest'));
+    expect(again.hostChanged).toBe(false);
+    expect(again.member).toMatchObject({ role: 'guest', slot: 2 });
+    expect(room.list().find((m) => m.userId === 'spec')).toMatchObject({ role: 'spectator', slot: 0 });
+    expect(room.list().map((m) => m.userId)).toEqual(['host', 'guest', 'spec']);
+  });
+
+  it('keeps a spectator a spectator and its join order when it reconnects', () => {
+    const room = new Room('r');
+    room.join(user('host', true));
+    room.join(user('guest'));
+    room.join(user('spec'));
+    room.join(user('spec'));
+    expect(room.list().find((m) => m.userId === 'spec')).toMatchObject({ role: 'spectator', slot: 0 });
+    room.leave(room.list().find((m) => m.userId === 'guest')!.id);
+    expect(room.list().find((m) => m.userId === 'spec')).toMatchObject({ role: 'guest', slot: 2 });
+  });
+
+  it('does not let a host that reconnects without a runtime keep the host role', () => {
+    const room = new Room('r');
+    room.join(user('a', true));
+    room.join(user('b', true));
+    const again = room.join(user('a', false));
+    expect(again.member.role).not.toBe('host');
     expect(room.hostUserId).toBe('b');
   });
 

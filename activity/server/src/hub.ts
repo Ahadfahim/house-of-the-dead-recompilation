@@ -18,6 +18,7 @@ import {
   type Message,
   type RolePayload,
 } from '@hod1/shared';
+import type { MediaLimits } from './config';
 import { decideRelay, newMediaState, type BackpressureConfig, type ClientMediaState, type MediaKind } from './backpressure';
 import type { Logger } from './logger';
 import { Room, RoomFullError, RoomManager, type Member } from './room';
@@ -31,6 +32,7 @@ export interface ClientIdentity {
 
 export interface HubOptions {
   backpressure: BackpressureConfig;
+  media: MediaLimits;
   maxRooms: number;
   maxRoomMembers: number;
   heartbeatIntervalMs: number;
@@ -58,12 +60,12 @@ class TokenBucket {
     this.last = now;
   }
 
-  take(now: number): boolean {
+  take(now: number, cost = 1): boolean {
     const elapsed = Math.max(0, now - this.last);
     this.last = now;
     this.tokens = Math.min(this.capacity, this.tokens + (elapsed / 1000) * this.refillPerSecond);
-    if (this.tokens < 1) return false;
-    this.tokens -= 1;
+    if (this.tokens < cost) return false;
+    this.tokens -= cost;
     return true;
   }
 }
@@ -80,6 +82,9 @@ interface Client {
   lastRoleKey: string;
   bucket: TokenBucket;
   notHostWarned: boolean;
+  mediaWarned: boolean;
+  /** Host-media byte budget; only consulted while this client is the host. */
+  mediaBucket: TokenBucket;
 }
 
 interface LiveRoom {
@@ -159,6 +164,8 @@ export class RoomHub {
       lastRoleKey: '',
       bucket: new TokenBucket(120, 240, this.now()),
       notHostWarned: false,
+      mediaWarned: false,
+      mediaBucket: new TokenBucket(this.opts.media.hostBurstBytes, this.opts.media.hostBytesPerSecond, this.now()),
     };
     this.clients.add(client);
     client.helloTimer = setTimeout(() => {
@@ -401,6 +408,24 @@ export class RoomHub {
 
   private relayHostMedia(live: LiveRoom, host: Client, frame: Buffer, message: Message): void {
     const now = this.now();
+    const limits = this.opts.media;
+    const payloadBytes = message.payload.byteLength;
+    const maxBytes =
+      message.type === MessageType.VideoChunk
+        ? limits.maxVideoChunkBytes
+        : message.type === MessageType.AudioChunk
+          ? limits.maxAudioChunkBytes
+          : limits.maxConfigBytes;
+    if (payloadBytes > maxBytes) {
+      this.rejectHostMedia(host, 'media_too_large', `Payload of ${payloadBytes} bytes exceeds the ${maxBytes} byte limit for this message type`);
+      return;
+    }
+    if (!host.mediaBucket.take(now, frame.byteLength)) {
+      // Dropping video makes every later delta undecodable for viewers: have them wait for a keyframe.
+      if (message.type === MessageType.VideoChunk) for (const c of live.clients.values()) c.media.needsKeyframe = true;
+      this.rejectHostMedia(host, 'media_rate_limited', 'Host media exceeds the accepted byte rate');
+      return;
+    }
     let kind: MediaKind;
     switch (message.type) {
       case MessageType.VideoConfig: {
@@ -436,6 +461,12 @@ export class RoomHub {
       if (decision.requestKeyframe) wantKeyframe = true;
     }
     if (wantKeyframe) this.requestKeyframe(live);
+  }
+
+  private rejectHostMedia(host: Client, code: string, message: string): void {
+    if (host.mediaWarned) return;
+    host.mediaWarned = true;
+    this.sendError(host, code, message);
   }
 
   private validConfig(host: Client, message: Message, guard: (v: unknown) => boolean): boolean {

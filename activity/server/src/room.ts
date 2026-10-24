@@ -13,7 +13,8 @@ import type { Role, RosterMember, RosterPayload, Slot } from '@hod1/shared';
  *    until it leaves or becomes host.
  *  - Everyone else is a spectator (slot 0).
  *  - One connection per Discord user: a second connection from the same user
- *    replaces the first (handles reconnects and duplicate tabs).
+ *    replaces the first (handles reconnects and duplicate tabs) and keeps the
+ *    old connection's role, slot and join-order position.
  */
 
 export interface MemberInfo {
@@ -95,10 +96,21 @@ export class Room {
     if (replaced === null && this.members.size >= this.maxMembers) throw new RoomFullError();
 
     const previousHost = this.hostId;
-    if (replaced !== null) this.remove(replaced.id);
-
     const member: Member = { ...info, id: this.nextId++, role: 'spectator', slot: 0 };
-    this.members.set(member.id, member);
+    if (replaced === null) {
+      this.members.set(member.id, member);
+    } else {
+      // The new connection inherits the old one's seat and join-order position,
+      // so a reconnect or duplicate tab never demotes a player or promotes a spectator.
+      const wasHost = this.hostId === replaced.id;
+      const wasGuest = this.guestId === replaced.id;
+      const ordered = [...this.members.values()].map((m) => (m.id === replaced.id ? member : m));
+      this.members.clear();
+      for (const m of ordered) this.members.set(m.id, m);
+      // A host that reconnects without a runtime cannot keep the host role.
+      if (wasHost) this.hostId = member.hasRuntime ? member.id : null;
+      if (wasGuest) this.guestId = member.id;
+    }
     this.reassign();
     return { member, replaced, hostChanged: previousHost !== this.hostId };
   }
