@@ -187,6 +187,9 @@ export class Hod1Runtime implements RuntimeAdapter {
       files: data,
       requiredFiles: true,
       relativeMouse: false,
+      // THOTD.EXE uses COMCTL32 only for ordinal 17 (InitCommonControls),
+      // implemented by berrry's WAT handlers; no Windows DLL is distributed.
+      builtinDlls: ['comctl32.dll'],
       hod1Gamebios: { p1: 5, p2: 6, freePlay: true },
       cdAudio: Object.keys(trackMap).length > 0 ? {
         trackFiles: trackMap,

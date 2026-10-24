@@ -96,6 +96,8 @@ function installDomStubs() {
         return {
           style: {},
           setAttribute: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
           remove: function () {
             this.removed = true;
           },
@@ -205,6 +207,7 @@ test('Hod1Runtime: load() configures hod1Gamebios, cdAudio track map, relativeMo
     const embedded = env.appendedFrames[0].wineEmbeddedApps?.[EMBED_APP_ID];
     assert.ok(embedded, 'embedded app entry should be registered on iframe');
     assert.equal(embedded.relativeMouse, false);
+    assert.deepEqual(embedded.builtinDlls, ['comctl32.dll']);
     assert.deepEqual(embedded.hod1Gamebios, { p1: 5, p2: 6, freePlay: true });
     assert.ok(embedded.cdAudio, 'cdAudio should be configured when Music/TrackNN.ogg files exist');
     assert.equal(embedded.cdAudio.firstTrack, 1);

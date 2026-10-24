@@ -11,3 +11,4 @@
 # and G commits 1685053fb, 0cd174e03, bcce520da, resolving their overlap
 # in lib/apps.js and the callback census. No game assets are in the patch.
 0004-hod1-input-audio-combined.patch
+0005-explicit-builtin-system-dlls.patch

@@ -8,6 +8,7 @@
     "build": "bash berrry/build.sh",
     "typecheck": "tsc -p hod1/tsconfig.json --noEmit",
     "test": "node --test hod1/test/*.test.mjs",
+    "test:dll-policy": "node --test berrry/test/builtin-dlls.test.cjs",
     "serve": "node demo/serve.mjs",
     "smoke": "node demo/smoke.mjs"
   },

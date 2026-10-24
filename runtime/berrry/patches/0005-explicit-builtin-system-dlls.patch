@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Respect an app's explicit built-in system DLL selection
+
+HOD1 imports only COMCTL32 ordinal 17 (InitCommonControls), which the
+runtime implements in WAT. The HOD1 bundle does not ship Windows DLLs.
+Select that implementation before walking the PE graph instead of making
+a guaranteed missing-file request and accidentally falling back afterward.
+Other apps and explicitly declared external DLLs keep their normal loader.
+
+diff --git a/lib/browser-shell.js b/lib/browser-shell.js
+--- a/lib/browser-shell.js
++++ b/lib/browser-shell.js
+@@ -3720,11 +3720,15 @@
+         if (ctx.launch) ctx.launch.beginBatch(`${appLabelFor(sel, app)} libraries`, null);
+         const inheritedDlls = new Set((app.inheritedDlls || []).map(n => String(n).toLowerCase()));
++        // An explicit app policy, not a missing-file fallback. In particular,
++        // HOD1's COMCTL32#17 is the built-in InitCommonControls handler.
++        if (app.builtinDlls && app.builtinDlls.length) {
++          log.textContent += `Built-in DLL handlers: ${app.builtinDlls.join(', ')}\n`;
++        }
+         const missingDeclaredDlls = [];
+         const dllsToLoad = await window.processBoot.resolveDllGraph({
+           exeBytes: wine._exeBytes,
+           seeds: app.dlls || [],
+-          isLoadable: name => inheritedDlls.has(String(name).toLowerCase()) ||
+-            window.dllRegistry.isLoadableDll(name),
++          isLoadable: name => window.dllRegistry.isLoadableForApp(name, app),
+           detectRequiredDlls: DllLoader && DllLoader.detectRequiredDlls,
+           loadSpec: fetchDll,
+           onLog: (msg) => { log.textContent += msg + '\n'; },
+diff --git a/lib/dll-registry.js b/lib/dll-registry.js
+--- a/lib/dll-registry.js
++++ b/lib/dll-registry.js
+@@ -139,6 +139,15 @@
+ function isLoadableDll(name) {
+   return LOADABLE_DLLS.has(String(name || '').toLowerCase());
+ }
++
++// Explicit app-selected emulation takes precedence over the PE registry.
++// This does not affect declared seeds: resolveDllGraph always loads those.
++function isLoadableForApp(name, app = {}) {
++  const key = String(name || '').toLowerCase();
++  const has = list => (list || []).some(n => String(n).toLowerCase() === key);
++  if (has(app.builtinDlls)) return false;
++  return has(app.inheritedDlls) || isLoadableDll(key);
++}
+ 
+ function dllPath(name) {
+   return DLL_PATHS[String(name || '').toLowerCase()] || null;
+@@ -154,7 +163,7 @@
+   return [...names].sort((a, b) => rank(a) - rank(b));
+ }
+ 
+-const api = { DLL_PATHS, APP_LOCAL_DLLS, LOADABLE_DLLS, isLoadableDll, dllPath, orderDlls };
++const api = { DLL_PATHS, APP_LOCAL_DLLS, LOADABLE_DLLS, isLoadableDll, isLoadableForApp, dllPath, orderDlls };
+ 
+ if (typeof module !== 'undefined' && module.exports) module.exports = api;
+ if (typeof window !== 'undefined') window.dllRegistry = api;

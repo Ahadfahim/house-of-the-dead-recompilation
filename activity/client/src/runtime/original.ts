@@ -47,6 +47,12 @@ export interface OriginalRuntimeAdapterOptions extends Hod1RuntimeModuleOptions 
   moduleLoader?: (moduleUrl: string) => Promise<Hod1RuntimeModule>;
 }
 
+interface IframeWineAudioOutput {
+  getContext?(): AudioContext | null;
+  getMediaStream?(): MediaStream | null;
+  onOutput?(cb: (out: { context: AudioContext; node: AudioNode }) => void): () => void;
+}
+
 function defaultModuleLoader(moduleUrl: string): Promise<Hod1RuntimeModule> {
   const resolved =
     typeof window !== 'undefined' && typeof window.location?.href === 'string'
@@ -126,6 +132,8 @@ export class OriginalHod1RuntimeAdapter implements RuntimeAdapter {
   private readonly statusListeners = new Set<(text: string) => void>();
   private inner: Hod1RuntimeInstance | null = null;
   private innerStatusUnsub: (() => void) | null = null;
+  private iframeAudioUnsub: (() => void) | null = null;
+  private audioPullEl: HTMLAudioElement | null = null;
   private painter: OverlayPainter | null = null;
   private fallbackCanvas: HTMLCanvasElement | null = null;
   private _info: RuntimeInfo = DEFAULT_ORIGINAL_RUNTIME_INFO;
@@ -174,6 +182,7 @@ export class OriginalHod1RuntimeAdapter implements RuntimeAdapter {
     if (this.inner && this.inner !== instance) {
       this.innerStatusUnsub?.();
       this.innerStatusUnsub = null;
+      this.teardownAudioPull();
       await this.inner.stop();
       this.inner.dispose();
     }
@@ -220,13 +229,15 @@ export class OriginalHod1RuntimeAdapter implements RuntimeAdapter {
     }
     if (mountEl !== undefined) {
       await (this.inner.start as (el?: HTMLElement) => Promise<void>)(mountEl);
-      return;
+    } else {
+      await this.inner.start();
     }
-    await this.inner.start();
+    this.attachIframeAudioPull();
   }
 
   async stop(): Promise<void> {
     this.loadToken++;
+    this.teardownAudioPull();
     if (this.inner === null) return;
     await this.inner.stop();
   }
@@ -235,6 +246,7 @@ export class OriginalHod1RuntimeAdapter implements RuntimeAdapter {
     if (this.disposed) return;
     this.disposed = true;
     this.loadToken++;
+    this.teardownAudioPull();
     this.innerStatusUnsub?.();
     this.innerStatusUnsub = null;
     this.statusListeners.clear();
@@ -278,6 +290,9 @@ export class OriginalHod1RuntimeAdapter implements RuntimeAdapter {
   }
 
   setInput(slot: 1 | 2, input: PlayerInput): void {
+    if (input.trigger || input.reload || input.start) {
+      this.resumeIframeAudio();
+    }
     this.inner?.setInput(slot, input);
   }
 
@@ -288,6 +303,79 @@ export class OriginalHod1RuntimeAdapter implements RuntimeAdapter {
 
   stats(): unknown {
     return this.inner?.stats?.() ?? null;
+  }
+
+  /**
+   * Chromium's `AudioContext.createMediaStreamSource(stream)` requires an `<audio>` element to
+   * pull packets when `stream` originates in another `AudioContext` (the hidden berrry iframe).
+   */
+  private attachIframeAudioPull(): void {
+    this.teardownAudioPull();
+    const out = this.findIframeAudioOutput();
+    if (!out || typeof out.onOutput !== 'function') return;
+    try {
+      this.iframeAudioUnsub = out.onOutput(({ context }) => {
+        void context?.resume?.().catch(() => undefined);
+        const stream = out.getMediaStream?.() ?? null;
+        if (!stream || typeof Audio !== 'function') return;
+        if (this.audioPullEl === null) {
+          this.audioPullEl = new Audio();
+          this.audioPullEl.muted = true;
+          this.audioPullEl.volume = 0;
+        }
+        if (this.audioPullEl.srcObject !== stream) {
+          this.audioPullEl.srcObject = stream;
+        }
+        void this.audioPullEl.play().catch(() => undefined);
+      });
+    } catch {
+      // Best-effort bridge helper; never break start().
+    }
+  }
+
+  private resumeIframeAudio(): void {
+    try {
+      const out = this.findIframeAudioOutput();
+      const ctx = out?.getContext?.();
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => undefined);
+      }
+      if (this.audioPullEl && this.audioPullEl.paused) {
+        void this.audioPullEl.play().catch(() => undefined);
+      }
+    } catch {
+      // Ignore cross-frame/teardown races.
+    }
+  }
+
+  private findIframeAudioOutput(): IframeWineAudioOutput | null {
+    if (typeof document === 'undefined') return null;
+    try {
+      const root = this.container ?? document;
+      const frame = root.querySelector('iframe[title="The House of the Dead runtime"]') as HTMLIFrameElement | null;
+      const win = frame?.contentWindow as (Window & { WineAudioOutput?: IframeWineAudioOutput }) | null;
+      return win?.WineAudioOutput ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private teardownAudioPull(): void {
+    try {
+      this.iframeAudioUnsub?.();
+    } catch {
+      // Ignore.
+    }
+    this.iframeAudioUnsub = null;
+    if (this.audioPullEl !== null) {
+      try {
+        this.audioPullEl.pause();
+        this.audioPullEl.srcObject = null;
+      } catch {
+        // Ignore.
+      }
+      this.audioPullEl = null;
+    }
   }
 
   private emitStatus(text: string): void {
