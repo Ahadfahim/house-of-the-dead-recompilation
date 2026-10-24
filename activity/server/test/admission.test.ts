@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { MessageType, isRolePayload, type RolePayload } from '@hod1/shared';
 import { ConfigError, loadConfig, type ServerConfig } from '../src/config';
-import type { FetchLike } from '../src/discord';
+import { InstanceLookupCache, type FetchLike } from '../src/discord';
 import { silentLogger } from '../src/logger';
 import { startServer, type RunningServer } from '../src/server';
 import { TicketError, TicketReplayGuard, issueTicket, verifyTicket } from '../src/ticket';
@@ -149,6 +149,7 @@ describe('configuration', () => {
 describe('session admission with mocked Discord', () => {
   let server: RunningServer;
   let discord: ReturnType<typeof fakeDiscord>;
+  let discordWorld: World;
   let clock: number;
   let config: ServerConfig;
   const base = (): string => `http://127.0.0.1:${server.port}`;
@@ -168,7 +169,8 @@ describe('session admission with mocked Discord', () => {
   }
 
   beforeEach(async () => {
-    discord = fakeDiscord(world());
+    discordWorld = world();
+    discord = fakeDiscord(discordWorld);
     clock = 1_700_000_000_000;
     config = loadConfig(prodEnv());
     server = await startServer(config, { fetchImpl: discord.fetch, now: () => clock, logger: silentLogger });
@@ -277,6 +279,82 @@ describe('session admission with mocked Discord', () => {
     for (const body of bodies) {
       for (const secret of [CLIENT_SECRET, BOT, TICKET_SECRET, 'tok-unknown', 'tok-foreign-app']) expect(body).not.toContain(secret);
     }
+  });
+
+  describe('instance lookup cache', () => {
+    const ALICE = '1000000000000001';
+    const BOB = '1000000000000002';
+    const instanceCalls = (): number => discord.calls.filter((c) => c.url.includes('/activity-instances/')).length;
+
+    it('serves the other participants of an instance from one recent lookup, then expires', async () => {
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      expect((await session('tok-bob', 'i-good')).status).toBe(200);
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      expect(instanceCalls()).toBe(1);
+      clock += config.instanceCacheMs + 1;
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      expect(instanceCalls()).toBe(2);
+    });
+
+    it('still refuses a non-participant and a foreign-app token while the instance is cached', async () => {
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      const outsider = await session('tok-mallory', 'i-good');
+      expect(outsider.status).toBe(403);
+      expect(outsider.body.error).toBe('not_a_participant');
+      expect(instanceCalls()).toBe(1);
+      expect((await session('tok-foreign-app', 'i-good')).status).toBe(401);
+    });
+
+    it('does not trust a cached list for a user it omits for long: a late joiner is looked up again', async () => {
+      discordWorld.instances['i-good']!.users = [ALICE];
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      // Bob has not joined yet and the lookup is only moments old: refused without a new request.
+      expect((await session('tok-bob', 'i-good')).status).toBe(403);
+      expect(instanceCalls()).toBe(1);
+      // Bob joins; the cached list is now old enough to be re-checked, well inside the TTL.
+      discordWorld.instances['i-good']!.users = [ALICE, BOB];
+      clock += 1500;
+      expect(clock - 1_700_000_000_000).toBeLessThan(config.instanceCacheMs);
+      expect((await session('tok-bob', 'i-good')).status).toBe(200);
+      expect(instanceCalls()).toBe(2);
+    });
+
+    it('forgets a participant who left once the entry expires', async () => {
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      discordWorld.instances['i-good']!.users = [BOB];
+      clock += config.instanceCacheMs + 1;
+      const result = await session('tok-alice', 'i-good');
+      expect(result.status).toBe(403);
+      expect(result.body.error).toBe('not_a_participant');
+    });
+
+    it('never caches unknown, foreign or inconsistent instances', async () => {
+      for (const id of ['i-nope', 'i-foreign', 'i-no-ids', 'i-other-id']) {
+        await session('tok-alice', id);
+        await session('tok-alice', id);
+      }
+      expect(instanceCalls()).toBe(8);
+    });
+
+    it('can be switched off with HOD1_INSTANCE_CACHE_MS=0', async () => {
+      await server.close();
+      config = loadConfig(prodEnv({ HOD1_INSTANCE_CACHE_MS: '0' }));
+      server = await startServer(config, { fetchImpl: discord.fetch, now: () => clock, logger: silentLogger });
+      expect((await session('tok-alice', 'i-good')).status).toBe(200);
+      expect((await session('tok-bob', 'i-good')).status).toBe(200);
+      expect(instanceCalls()).toBe(2);
+    });
+
+    it('keeps its memory bounded', () => {
+      const cache = new InstanceLookupCache(1000, 2);
+      cache.set('a', ['1'], 0);
+      cache.set('b', ['2'], 1);
+      cache.set('c', ['3'], 2); // evicts the oldest entry
+      expect(cache.get('a', 3)).toBeNull();
+      expect(cache.get('b', 3)?.users.has('2')).toBe(true);
+      expect(cache.get('c', 3)?.users.has('3')).toBe(true);
+      expect(cache.get('b', 1001)).toBeNull(); // expired
+    });
   });
 
   it('rejects a Discord user who is not a participant of the instance', async () => {

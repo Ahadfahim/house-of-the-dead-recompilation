@@ -29,6 +29,8 @@ export interface ServerConfig {
   media: MediaLimits;
   /** Admission requests (/api/token, /api/session) allowed per client IP per minute. */
   admissionRatePerMinute: number;
+  /** How long a validated activity-instance participant list is reused, in milliseconds. 0 disables the cache. */
+  instanceCacheMs: number;
   maxRooms: number;
   maxRoomMembers: number;
   heartbeatIntervalMs: number;
@@ -42,9 +44,9 @@ export interface MediaLimits {
   maxAudioChunkBytes: number;
   /** Largest accepted JSON config payload. */
   maxConfigBytes: number;
-  /** Sustained host media rate accepted per room, bytes per second. */
+  /** Sustained media rate accepted from the host connection, bytes per second. */
   hostBytesPerSecond: number;
-  /** Burst allowance for host media, bytes. At least one maximal video chunk. */
+  /** Burst allowance for host media, bytes. Several maximal video chunks. */
   hostBurstBytes: number;
 }
 
@@ -143,9 +145,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       maxAudioChunkBytes: 64 * 1024,
       maxConfigBytes: 16 * 1024,
       hostBytesPerSecond: intFrom(env.HOD1_HOST_MEDIA_BYTES_PER_SECOND, 2 * 1024 * 1024, 'HOD1_HOST_MEDIA_BYTES_PER_SECOND', 1024),
-      hostBurstBytes: Math.max(4 * 1024 * 1024, Math.min(1024 * 1024, Math.floor((dropThreshold * 32) / 4))),
+      hostBurstBytes: 4 * 1024 * 1024,
     },
     admissionRatePerMinute: intFrom(env.HOD1_ADMISSION_RATE_PER_MINUTE, 30, 'HOD1_ADMISSION_RATE_PER_MINUTE', 1),
+    instanceCacheMs: intFrom(env.HOD1_INSTANCE_CACHE_MS, 5000, 'HOD1_INSTANCE_CACHE_MS', 0),
     maxRooms: intFrom(env.HOD1_MAX_ROOMS, 200, 'HOD1_MAX_ROOMS', 1),
     maxRoomMembers: intFrom(env.HOD1_MAX_ROOM_MEMBERS, 50, 'HOD1_MAX_ROOM_MEMBERS', 1),
     heartbeatIntervalMs: 15_000,

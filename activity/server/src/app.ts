@@ -5,6 +5,7 @@ import type { ServerConfig } from './config';
 import {
   AdmissionError,
   INSTANCE_ID_PATTERN,
+  InstanceLookupCache,
   assertInstanceMembership,
   exchangeCode,
   fetchDiscordUser,
@@ -40,6 +41,7 @@ export function createApp(deps: AppDeps): express.Express {
   const ipLimiter = new RateLimiter(config.admissionRatePerMinute, 60_000);
   const globalLimiter = new RateLimiter(config.admissionRatePerMinute * 10, 60_000);
   const userLimiter = new RateLimiter(Math.max(5, Math.ceil(config.admissionRatePerMinute / 2)), 60_000);
+  const instanceCache = new InstanceLookupCache(config.instanceCacheMs);
   const throttle = (req: Request, _res: Response, next: NextFunction): void => {
     const t = now();
     if (!ipLimiter.allow(req.socket.remoteAddress ?? 'unknown', t) || !globalLimiter.allow('all', t)) {
@@ -80,7 +82,11 @@ export function createApp(deps: AppDeps): express.Express {
     }
     const user = await fetchDiscordUser(fetchImpl, config.discordApiBase, config.discord.clientId, accessToken);
     if (!userLimiter.allow(user.id, now())) throw new AdmissionError(429, 'rate_limited', 'Too many requests');
-    await assertInstanceMembership(fetchImpl, config.discordApiBase, config.discord, instanceId, user.id);
+    const lookupAt = now();
+    await assertInstanceMembership(fetchImpl, config.discordApiBase, config.discord, instanceId, user.id, {
+      cache: instanceCache,
+      now: lookupAt,
+    });
     const { ticket, claims } = issueTicket(
       config.ticketSecret,
       { app: config.appId, ins: instanceId, uid: user.id, name: user.name, av: user.avatar },
