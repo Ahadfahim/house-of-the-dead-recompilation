@@ -1,6 +1,7 @@
 import type { RawData, WebSocket } from 'ws';
 import {
   CloseCode,
+  HEADER_SIZE,
   MessageType,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -43,6 +44,25 @@ export interface HubOptions {
 
 /** Non-host clients only ever send hello, input, ping and keyframe requests: all tiny. */
 const MAX_NON_HOST_FRAME_BYTES = 4096;
+
+/** Largest WebSocket message the host may send: the biggest payload cap plus the frame header. */
+export function maxHostFrameBytes(media: MediaLimits): number {
+  return Math.max(media.maxVideoChunkBytes, media.maxAudioChunkBytes, media.maxConfigBytes) + HEADER_SIZE;
+}
+
+/**
+ * Sets the largest message `ws` will accept from one socket. The `maxPayload` server option is
+ * fixed per server and ws has no public per-socket setter, but its Receiver compares the declared
+ * length with `_maxPayload` as soon as each frame header arrives, before any payload is buffered.
+ * If a future ws version drops that field this does nothing and the size checks in `onMessage`,
+ * which run after the whole frame has been received, remain the fallback.
+ */
+function setSocketMaxPayload(ws: WebSocket, bytes: number): void {
+  const receiver = (ws as unknown as { _receiver?: { _maxPayload?: unknown } })._receiver;
+  if (receiver !== undefined && receiver !== null && typeof receiver._maxPayload === 'number') {
+    receiver._maxPayload = bytes;
+  }
+}
 /** Minimum spacing between keyframe requests forwarded to one host. */
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 100;
 const WS_OPEN = 1;
@@ -119,11 +139,13 @@ export class RoomHub {
   private readonly lives = new Map<string, LiveRoom>();
   private readonly clients = new Set<Client>();
   private readonly now: () => number;
+  private readonly hostFrameLimit: number;
   private heartbeat: NodeJS.Timeout | null = null;
 
   constructor(private readonly opts: HubOptions) {
     this.rooms = new RoomManager(opts.maxRooms, opts.maxRoomMembers);
     this.now = opts.now ?? Date.now;
+    this.hostFrameLimit = maxHostFrameBytes(opts.media);
   }
 
   start(): void {
@@ -168,6 +190,8 @@ export class RoomHub {
       mediaBucket: new TokenBucket(this.opts.media.hostBurstBytes, this.opts.media.hostBytesPerSecond, this.now()),
     };
     this.clients.add(client);
+    // Until hello succeeds, and for every non-host afterwards, ws refuses large frames as their header arrives.
+    this.applyFrameLimit(client);
     client.helloTimer = setTimeout(() => {
       this.fail(client, CloseCode.HelloTimeout, 'hello_timeout', 'No hello received');
     }, this.opts.helloTimeoutMs);
@@ -188,6 +212,11 @@ export class RoomHub {
       this.opts.logger.warn(`socket error for user ${identity.userId}: ${error.message}`);
     });
     ws.on('close', () => this.onClose(client));
+  }
+
+  /** Per-socket early size limit: only the current host may send media-sized frames. */
+  private applyFrameLimit(client: Client): void {
+    setSocketMaxPayload(client.ws, client.member?.role === 'host' ? this.hostFrameLimit : MAX_NON_HOST_FRAME_BYTES);
   }
 
   // ---- inbound -----------------------------------------------------------
@@ -361,6 +390,7 @@ export class RoomHub {
     for (const c of live.clients.values()) {
       const member = c.member;
       if (member === null) continue;
+      this.applyFrameLimit(c); // the host seat may have moved
       const role: RolePayload = {
         role: member.role,
         slot: member.slot,

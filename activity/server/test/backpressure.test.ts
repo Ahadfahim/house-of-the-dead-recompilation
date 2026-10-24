@@ -12,7 +12,7 @@ import {
   type Message,
 } from '@hod1/shared';
 import { decideRelay, newMediaState, type BackpressureConfig } from '../src/backpressure';
-import type { MediaLimits } from '../src/config';
+import { loadConfig, type MediaLimits } from '../src/config';
 import { RoomHub } from '../src/hub';
 import { silentLogger } from '../src/logger';
 import { AUDIO_CONFIG, VIDEO_CONFIG, audioChunk, videoChunk } from './helpers';
@@ -158,7 +158,7 @@ describe('hub media relay under backpressure', () => {
   let hub: RoomHub | null = null;
   afterEach(() => hub?.closeAll());
 
-  function setup(mediaLimits: MediaLimits = media): {
+  function setup(mediaLimits: MediaLimits = media, backpressure: BackpressureConfig = cfg): {
     host: FakeSocket;
     guest: FakeSocket;
     spectator: FakeSocket;
@@ -167,7 +167,7 @@ describe('hub media relay under backpressure', () => {
   } {
     let clock = 1_000_000;
     hub = new RoomHub({
-      backpressure: cfg,
+      backpressure,
       media: mediaLimits,
       maxRooms: 10,
       maxRoomMembers: 10,
@@ -310,5 +310,44 @@ describe('hub media relay under backpressure', () => {
     expect(videoSeqs(guest)).toEqual([1, 2]);
     host.receive(videoChunk(5, true, 1000));
     expect(videoSeqs(guest)).toEqual([1, 2, 5]);
+  });
+
+  describe('with the default configuration', () => {
+    const real = loadConfig({ HOD1_DEV: '1' });
+
+    it('keeps every media cap well below half the hard limit', () => {
+      const { maxVideoChunkBytes, maxAudioChunkBytes, maxConfigBytes } = real.media;
+      expect(Math.max(maxVideoChunkBytes, maxAudioChunkBytes, maxConfigBytes)).toBeLessThanOrEqual(real.backpressure.hardLimitBytes / 4);
+      expect(real.media.hostBurstBytes).toBeGreaterThanOrEqual(maxVideoChunkBytes);
+    });
+
+    it('a 5 MiB keyframe followed by an audio chunk does not disconnect a normally draining viewer', () => {
+      const { host, guest, advance } = setup(real.media, real.backpressure);
+      host.receive(videoChunk(1, true, 5 * 1024 * 1024));
+      advance(50);
+      host.receive(audioChunk(2));
+      expect(guest.closeInfo).toBeNull();
+      expect(videoSeqs(guest)).toEqual([]);
+      expect(guest.messages(MessageType.AudioChunk).map((m) => m.seq)).toEqual([2]);
+      expect(new TextDecoder().decode(host.messages(MessageType.Error)[0]!.payload)).toContain('media_too_large');
+      // A keyframe at the cap is still relayed.
+      host.receive(videoChunk(3, true, real.media.maxVideoChunkBytes));
+      expect(videoSeqs(guest)).toEqual([3]);
+      expect(guest.closeInfo).toBeNull();
+    });
+
+    it('an always-keyframe host cannot push a viewer that never drains past the hard limit', () => {
+      const { host, guest, advance } = setup(real.media, real.backpressure);
+      const size = real.media.maxVideoChunkBytes;
+      for (let seq = 1; seq <= 40; seq++) {
+        const before = guest.sent.length;
+        host.receive(videoChunk(seq, true, size));
+        if (guest.sent.length > before) guest.bufferedAmount += guest.sent.at(-1)!.byteLength;
+        advance(600); // inside the sustained byte rate, so only backpressure is being exercised
+      }
+      expect(guest.closeInfo).toBeNull();
+      expect(guest.bufferedAmount).toBeLessThanOrEqual(real.backpressure.hardLimitBytes);
+      expect(guest.bufferedAmount).toBeGreaterThan(0);
+    });
   });
 });

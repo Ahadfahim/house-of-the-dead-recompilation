@@ -1,3 +1,4 @@
+import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CloseCode,
@@ -252,6 +253,72 @@ describe('DEV mode end-to-end relay', () => {
     expect(role(hostAgain)).toMatchObject({ role: 'host', slot: 1, hostUserId: 'host' });
     await guestAgain.waitUntil(() => lastRoster(guestAgain).hostUserId === 'host', 3000, 'roster after host reconnect');
     expect(guestAgain.ofType(MessageType.Role)).toHaveLength(1); // role unchanged for the guest
+  });
+
+  /**
+   * Writes only the header of a masked binary frame that declares `declaredBytes` of payload, then stops.
+   * A server that enforces its size limit per frame header closes at once; one that only checks the
+   * assembled message would sit waiting for a payload that never comes.
+   */
+  function sendOversizedHeader(client: TestClient, declaredBytes: number): void {
+    const header = Buffer.alloc(2 + 8 + 4);
+    header[0] = 0x82; // FIN, binary
+    header[1] = 0x80 | 127; // masked, 64-bit length follows
+    header.writeBigUInt64BE(BigInt(declaredBytes), 2);
+    (client.ws as unknown as { _socket: Duplex })._socket.write(header);
+  }
+
+  it('closes a socket that declares a large frame before hello, without waiting for the payload', async () => {
+    const early = await TestClient.connect(url('early'));
+    clients.push(early);
+    sendOversizedHeader(early, 64 * 1024);
+    expect((await early.waitForClose()).code).toBe(1009);
+    expect(server.hub.stats().clients).toBe(0);
+  });
+
+  it('closes a guest or spectator that declares a media-sized frame, but lets the host send one', async () => {
+    const host = await join('host', true);
+    const guest = await join('guest', false);
+    const spectator = await join('spectator', false);
+
+    sendOversizedHeader(guest, 64 * 1024);
+    expect((await guest.waitForClose()).code).toBe(1009);
+    sendOversizedHeader(spectator, 5 * 1024 * 1024);
+    expect((await spectator.waitForClose()).code).toBe(1009);
+
+    // The host's limit is the media cap, so a large keyframe goes through to the remaining viewer.
+    const viewer = await join('viewer', false);
+    const keyframe = videoChunk(1, true, 600 * 1024);
+    host.send(keyframe);
+    const relayed = await viewer.waitForType(MessageType.VideoChunk);
+    expect(relayed.frame.byteLength).toBe(keyframe.byteLength);
+    expect(host.closeInfo).toBeNull();
+  });
+
+  it('moves the larger limit with the host seat when the host leaves', async () => {
+    const first = await join('first', true);
+    const second = await join('second', true); // spectator with a runtime, next in line
+    first.close();
+    await first.waitForClose();
+    await second.waitUntil(() => second.ofType(MessageType.Role).length >= 2, 3000, 'promotion');
+    expect(role(second, 2)).toMatchObject({ role: 'host' });
+    const viewer = await join('viewer', false);
+    second.send(videoChunk(1, true, 600 * 1024));
+    await viewer.waitForType(MessageType.VideoChunk);
+    expect(second.closeInfo).toBeNull();
+    // A demoted-by-reconnect or ordinary guest never gets that limit: a plain viewer is still capped.
+    sendOversizedHeader(viewer, 64 * 1024);
+    expect((await viewer.waitForClose()).code).toBe(1009);
+  });
+
+  it('disconnects a host whose keyframe exceeds the cap, and never disconnects the viewers', async () => {
+    const host = await join('host', true);
+    const guest = await join('guest', false);
+    host.send(videoChunk(1, true, 5 * 1024 * 1024));
+    expect((await host.waitForClose()).code).toBe(1009);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(guest.closeInfo).toBeNull();
+    expect(guest.ofType(MessageType.VideoChunk)).toHaveLength(0);
   });
 
   it('rejects malformed frames, bad hellos, and unknown dev identities', async () => {

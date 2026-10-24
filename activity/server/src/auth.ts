@@ -50,9 +50,9 @@ function cleanName(value: string | null, fallback: string): string {
  *
  *  - Normal mode: `?ticket=` must be a valid, unexpired, unused HMAC ticket
  *    issued by POST /api/session for this application.
- *  - DEV mode (HOD1_DEV=1, direct loopback only; proxied/tunnelled requests
- *    are refused): `?devUser=&devName=&instanceId=` supplies a mock identity and NO Discord check happens. This is insecure
- *    and logged on every use.
+ *  - DEV mode (HOD1_DEV=1, direct loopback only; proxied/tunnelled requests are
+ *    refused): `?devUser=&devName=&instanceId=` supplies a mock identity and NO
+ *    Discord check happens. This is insecure and logged on every use.
  */
 export function authenticateUpgrade(req: IncomingMessage, url: URL, ctx: AuthContext): UpgradeAuth {
   const { config, now, replay, logger } = ctx;
