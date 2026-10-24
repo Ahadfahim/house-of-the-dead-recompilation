@@ -149,7 +149,7 @@ Binary WebSocket frames, big-endian: `type u8 | flags u8 | seq u32 | timestamp u
 `client/src/runtime/types.ts` defines the boundary. The adapter must not import Discord APIs.
 
 ```ts
-type RuntimeSource = FileSystemDirectoryHandle | FileList; // the user's local game folder
+type RuntimeSource = FileSystemDirectoryHandle | FileList; // hosted cached files or a diagnostic local folder
 
 interface RuntimeAdapter {
   readonly info: RuntimeInfo;                    // label, isFixture, width, height, frameRate
@@ -175,21 +175,32 @@ interface RuntimeAdapter {
 | --- | --- |
 | Protocol, server, admission, rooms, relay, backpressure | Real implementation, covered by tests. |
 | Discord SDK handshake, token exchange, instance check | Real code paths; exercised only against mocked Discord APIs, never against Discord itself. |
-| WebCodecs host encode / guest decode, Opus AudioWorklet path, input mapping, local crosshair | Real; exercised in desktop Chromium with the fixture (see below). |
+| WebCodecs host encode / guest decode, Opus AudioWorklet path, input mapping, local crosshair | Real; exercised with the original game in two desktop Chrome processes and separately with the fixture (see below). |
 | `FixtureRuntime` ("TEST FIXTURE - not the game") | Test pattern, shot flashes, test tone. Proves plumbing only. It says nothing about the original game, its determinism, or its performance. |
 | `OriginalHod1RuntimeAdapter` ("Original The House of the Dead (1998 PC) on berrry-wine") | Wired via `registerOriginalRuntime` to `/runtime/hod1/index.js` and `/runtime/berrry/` (served from `runtime/dist` or `HOD1_RUNTIME_DIST`). |
 
 ## Verification
 
-- `npm ci && npm run build && npm test` from `activity/`.
-- Manual, desktop Chromium via the dev flow above: host encoded H.264 baseline `avc1.42001f` at 30 fps (VP8 is the fallback), Opus audio over the AudioWorklet path with a ~45 ms guest buffer and no underruns, guest decoded and drew at 30 fps, a guest click arrived at the host with slot 2 and the expected fixed-point aim, and losing the host showed the waiting state.
-- Not verified: running inside Discord (proxy URL mappings, CSP, SDK RPC), more than one guest, Firefox/Safari WebCodecs differences, behavior on a congested real network, A/V alignment (see gaps).
+- `npm ci && npm run build && npm test && npm run typecheck` from `activity/`: 218 unit tests, type checks and production build passed on 2026-10-24.
+- **Genuine original game, hosted Play:** two separate desktop Chrome 155 processes passed 36 checks on local loopback. Both players clicked **Play**, with no folder chooser or hidden file input. Only the elected host downloaded the 211 game files (255,888,866 payload bytes); the guest downloaded none. All 211 persisted files matched the manifest's SHA-256 and size. A warm relaunch in the same browser profile booted the same original EXE/WASM with zero game-file requests or bytes transferred.
+- That genuine run also verified independent aim and ammunition, each player's own reload, Player 2 pause/resume, changing decoded video at about 30 fps, non-silent decoded game audio, guest socket reconnect with working controls/audio/video, and no duplicate streaming resources or uncaught exceptions.
+- **Genuine failure regressions:** account replacement during a paused download passed 7 checks (download aborted before release, no stale runtime or encoders); same-size cached-palette corruption passed 6 checks (one repair download, correct bytes in the running game); a failed host download passed 7 checks (next Play participant became host, original host received genuine gameplay audio/video as Player 2).
+- **Earlier fixture-only transport check:** desktop Chromium encoded H.264 baseline `avc1.42001f` at 30 fps (VP8 fallback), relayed Opus audio with a ~45 ms guest buffer, decoded at 30 fps, relayed slot-2 aim, and showed the waiting state after losing the host. The fixture remains explicitly labeled and does not supply the genuine-game evidence above.
+- Not verified: running inside Discord (proxy URL mappings, CSP, SDK RPC and cache persistence), genuine play with additional spectators, Firefox/Safari WebCodecs differences, behavior on a congested real network, or timestamp-based A/V alignment (see gaps).
+
+Run the genuine hosted checks after preparing the private game pack and staging the public runtime. From `activity/`:
+
+```sh
+npm run accept:original -- --hosted --game-pack "<private-pack>" --runtime-dist "<runtime-dist>" --out "<new-external-evidence-directory>"
+```
+
+Repeat with `--scenario replaced-host`, `--scenario cache-corruption`, or `--scenario failed-host` for the three controlled failure gates. Every run needs a new evidence directory outside the source checkout: its screenshots contain game imagery. These checks start their own loopback server and isolated Chrome profiles. The separate local-folder diagnostic remains available through `npm run accept:original -- --game "<original-game-folder>" --runtime-dist "<runtime-dist>" --out "<another-new-external-directory>"`.
 
 ## Known gaps
 
-- Host uplink carries one copy of the stream per viewer (no SFU). Fine for 2 players plus a few spectators.
+- The host sends one encoded stream to the room server over one WebSocket. The server relays it to each viewer, so server egress scales with viewer count.
 - No timestamp-based A/V sync: audio plays from a ~60 ms jitter buffer and video is drawn as soon as decoded.
-- The host tab must stay open; there is no host-reconnect grace period, so a host that drops loses the role to the next runtime holder (or the room waits).
+- The host tab must stay open; there is no host-reconnect grace period. When hosting passes to another eligible Play participant, that browser boots a fresh game. Game state is not migrated, so re-election does not preserve the current stage or player progress.
 - The server is a single process; tickets and rooms are in memory.
 - Avatars are not displayed (Discord's CDN needs its own URL mapping).
 - `npm audit` reports `zod` (a dependency of `@discord/embedded-app-sdk`) with no upstream fix; it is client-side and validates messages from Discord's own host window.

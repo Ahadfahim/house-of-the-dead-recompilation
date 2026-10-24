@@ -767,7 +767,9 @@ async function checkHostedDelivery({ host, guest, urlFor }) {
       const response = await cache.match(key);
       const bytes = await response.arrayBuffer();
       const hash = await crypto.subtle.digest('SHA-256', bytes);
-      files.push({ path: new URL(key.url).pathname.split('/').slice(2).map(decodeURIComponent).join('/'),
+      // The production cache uses version/content-SHA/path keys. Inspect the
+      // actual response bytes; the hash carried by the key is not trusted.
+      files.push({ path: new URL(key.url).pathname.split('/').slice(3).map(decodeURIComponent).join('/'),
         size: bytes.byteLength, sha256: [...new Uint8Array(hash)].map(v => v.toString(16).padStart(2, '0')).join('') });
     }
     return { names, files };
