@@ -3,7 +3,7 @@
 //
 //   npm run build             # produces server/dist
 //   npm run accept:original   # [-- --game <HOD1 folder>] [--runtime-dist <dir>] [--out <evidence dir>] [--headed]
-//   npm run accept:original -- --hosted --game-pack <private prepared pack> [--scenario replaced-host|cache-corruption]
+//   npm run accept:original -- --hosted --game-pack <private prepared pack> [--scenario replaced-host|cache-corruption|failed-host]
 //
 // Proves the complete end-to-end co-op loop through two separate Chrome processes:
 //   1. Hosted mode uses normal Play; local-folder mode remains a separate diagnostic.
@@ -35,8 +35,8 @@ const opt = (name, fallback) => {
 const headed = argv.includes('--headed');
 const hostedMode = argv.includes('--hosted');
 const scenario = opt('scenario', 'coop');
-if (!['coop', 'replaced-host', 'cache-corruption'].includes(scenario) || (scenario !== 'coop' && !hostedMode)) {
-  throw new Error('--scenario must be coop, or replaced-host/cache-corruption with --hosted');
+if (!['coop', 'replaced-host', 'cache-corruption', 'failed-host'].includes(scenario) || (scenario !== 'coop' && !hostedMode)) {
+  throw new Error('--scenario must be coop, or replaced-host/cache-corruption/failed-host with --hosted');
 }
 
 const defaultOutDir = path.join(os.tmpdir(), `hod1-original-coop-${Date.now()}`);
@@ -248,7 +248,8 @@ class Page {
         const request = this.network.get(msg.params.requestId);
         if (request) Object.assign(request, { failed: msg.params.errorText, canceled: msg.params.canceled === true });
       } else if (msg.method === 'Fetch.requestPaused') {
-        this.pausedRequests.push(msg.params);
+        if (this.failAssetRequests) void this.send('Fetch.failRequest', { requestId: msg.params.requestId, errorReason: 'Failed' }).catch(() => undefined);
+        else this.pausedRequests.push(msg.params);
       }
     });
   }
@@ -721,6 +722,20 @@ async function joinGuest(page, url) {
   await until(async () => (await ui(page)).role === 'Guest · Player 2', 30000, 'guest role badge');
 }
 
+async function enterArcade(host) {
+  await host.clickPicture(0.5, 0.5, 'left', 150);
+  await sleep(2200);
+  await host.movePicture(0.5, 0.5, 0.02, 0.02, 20, 16);
+  await sleep(400);
+  await host.movePicture(0.02, 0.02, 0.5, 0.46, 30, 16);
+  await sleep(600);
+  await host.clickPicture(0.5, 0.46, 'left', 150);
+  return until(async () => {
+    const gs = await host.eval('window.__acc.readGuestState()');
+    return gs?.gamebios?.players?.[0]?.state === 5 && gs.gamebios.players[0].life > 0 ? gs : false;
+  }, 25000, 'P1 active Arcade gameplay (players[0].state === 5 && life > 0)', 400);
+}
+
 async function checkNoPickers(page, phase) {
   const dom = await page.eval(`({ calls: window.__acc.pickerCalls, inputs: document.querySelectorAll('input[type="file"]').length })`);
   check(`${phase}: no folder chooser, file-input injection or hidden file input`,
@@ -868,6 +883,61 @@ async function checkCacheCorruption({ host, urlFor }) {
   await host.screenshot('corruption01-relaunch-result.png');
 }
 
+async function checkFailedHost({ host, guest: successor, urlFor }) {
+  log('--- failed-host gate: fail real host asset transfers and observe room re-election');
+  await host.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/game-assets/v/*', requestStage: 'Response' }] });
+  await host.goto(urlFor('alice', 'Alice'));
+  await until(() => host.clickButton('Play'), 15000, 'initial host normal Play');
+  await until(() => host.pausedRequests.length > 0, 30000, 'initial host asset download');
+  await joinGuest(successor, urlFor('bob', 'Bob'));
+  check('successor joins through normal Play without downloading while still a guest', successor.assetRequests().length === 0);
+  host.failAssetRequests = true;
+  for (const request of host.pausedRequests.splice(0)) {
+    await host.send('Fetch.failRequest', { requestId: request.requestId, errorReason: 'Failed' });
+  }
+  await until(async () => (await ui(successor)).role === 'Host · Player 1' &&
+    num((await ui(successor)).stats, /encode\s+\S+\s+(\d+) fps/) > 5, 180000, 'successor elected and genuine runtime streaming');
+  await until(async () => (await ui(host)).role === 'Guest · Player 2', 15000, 'failed original host rejoined as guest');
+  const oldResources = await live(host), newResources = await live(successor);
+  // Initial logo/title/menu cards are mostly static. Enter genuine gameplay
+  // through the successor's ordinary viewport before measuring moving video.
+  const palettes = loadPalettes(path.join(findGamePack(), 'files'));
+  await until(async () => {
+    const frame = await successor.eval('window.__acc.frameHistogram()');
+    if (!frame) return false;
+    const pal = bestPalette(palettes, frame.hist);
+    return pal.name === 'TITLE.PAL' && pal.coverage >= 0.9 && frame.colors >= 100;
+  }, 45000, 'successor genuine title screen');
+  // The palette can be installed during the last transition frame. Match the
+  // normal co-op title check's one-second observation budget before clicking.
+  await sleep(1000);
+  await enterArcade(successor);
+  // Match the normal genuine co-op gate: CD audio and interactive play begin
+  // after the opening camera sequence, not on the first joined-player frame.
+  await sleep(14000);
+  await host.eval('window.__acc.audioReset()');
+  const receivedVideo = await sampleVideo(host, 3000, 120);
+  const receivedAudio = await host.eval('window.__acc.audioRead()');
+  const identity = await successor.eval('window.__acc.readIdentity()');
+  const originalUi = await ui(host);
+  state.hosted.failedHost = { originalUi, oldResources, successorUi: await ui(successor), newResources,
+    receivedVideo, receivedAudio, identity, failedRequests: host.assetRequests(), successorRequests: successor.assetRequests() };
+  check('asset transfer failure releases hosting and elects the next Play participant',
+    identity?.exe?.sha256 === fileHash(path.join(findGamePack(), 'files/THOTD.EXE')) &&
+    originalUi.role === 'Guest · Player 2' && oldResources.VideoEncoder === 0 && oldResources.AudioEncoder === 0 &&
+    newResources.VideoEncoder === 1 && newResources.AudioEncoder === 1,
+    JSON.stringify({ oldResources, newResources, originalRole: originalUi.role, identity }));
+  check('failed host receives genuine successor gameplay video/audio with one room connection each',
+    receivedVideo.distinct >= 6 && receivedAudio.active > 0 && receivedAudio.peak > 0.005 &&
+    oldResources.WebSocket === 1 && newResources.WebSocket === 1 &&
+    (await ui(successor)).roster.length === 2,
+    JSON.stringify({ video: receivedVideo, audio: receivedAudio }));
+  await checkNoPickers(host, 'failed host');
+  await checkNoPickers(successor, 'successor Play');
+  await host.screenshot('failure01-original-now-guest.png');
+  await successor.screenshot('failure02-successor-host.png');
+}
+
 // ---- main ---------------------------------------------------------------------------------
 
 const state = { server: null, browsers: [], serverLog: '', gameplay: null, identity: null, hosted: null, clientDist: null };
@@ -953,6 +1023,10 @@ async function main() {
     await checkReplacedHost({ host, guest, urlFor });
     return;
   }
+  if (scenario === 'failed-host') {
+    await checkFailedHost({ host, guest, urlFor });
+    return;
+  }
 
   // -- 1. Hosted Play or the explicitly separate local-folder diagnostic ---------------------
   await host.goto(urlFor('alice', 'Alice'));
@@ -1030,26 +1104,7 @@ async function main() {
   await host.eval('window.__acc.audioReset()');
   await guest.eval('window.__acc.audioReset()');
 
-  // Click (0.5, 0.5) on Host #viewport to advance past Title into Main Menu.
-  await host.clickPicture(0.5, 0.5, 'left', 150);
-  await sleep(2200);
-  // Move pointer (0.5, 0.5) -> (0.02, 0.02) -> (0.5, 0.46) and click Arcade on Host #viewport.
-  await host.movePicture(0.5, 0.5, 0.02, 0.02, 20, 16);
-  await sleep(400);
-  await host.movePicture(0.02, 0.02, 0.5, 0.46, 30, 16);
-  await sleep(600);
-  await host.clickPicture(0.5, 0.46, 'left', 150);
-
-  // Wait up to 25s for P1 to enter active Arcade gameplay (players[0].state === 5 && life > 0).
-  const p1Active = await until(
-    async () => {
-      const gs = await host.eval('window.__acc.readGuestState()');
-      return gs?.gamebios?.players?.[0]?.state === 5 && gs.gamebios.players[0].life > 0 ? gs : false;
-    },
-    25000,
-    'P1 active Arcade gameplay (players[0].state === 5 && life > 0)',
-    400,
-  );
+  const p1Active = await enterArcade(host);
   check(
     'host outer #viewport navigation entered Arcade mode (P1 state=5, life=3, CD tracks=11, devices=[5,6])',
     p1Active.gamebios.players[0].state === 5 &&
