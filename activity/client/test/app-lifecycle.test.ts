@@ -429,6 +429,61 @@ describe('cancellation of pending hosted work', () => {
     expect((app as unknown as { hosting: boolean }).hosting).toBe(false);
   });
 
+  it('a queued guest role does not recreate the viewer or hide the disconnect message after a terminal close', async () => {
+    const runtime = fakeRuntime();
+    const started = deferred();
+    runtime.start.mockImplementation(() => started.promise);
+    const { conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush(); // the role queue is blocked on runtime.start()
+    sendRole(conn, GUEST); // queued behind it
+    conn.opts.onState('closed', 'this account connected from another tab');
+    h.uiCalls.length = 0;
+
+    started.resolve();
+    await flush();
+    expect(h.viewers).toBe(0);
+    expect(calls('showMessage')).toHaveLength(0); // "Disconnected" stays on screen
+    expect(calls('mount')).toHaveLength(0);
+  });
+
+  it('a queued guest role on the live connection still shows the viewer', async () => {
+    const runtime = fakeRuntime();
+    const started = deferred();
+    runtime.start.mockImplementation(() => started.promise);
+    const { conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush();
+    sendRole(conn, GUEST);
+    started.resolve();
+    await flush();
+    expect(h.viewers).toBe(1);
+    expect(calls('showMessage').some((a) => a[0] === 'Waiting')).toBe(true);
+  });
+
+  it('a stale host release keeps the display canvas of a guest viewer created meanwhile', async () => {
+    const runtime = fakeRuntime();
+    const started = deferred();
+    runtime.start.mockImplementation(() => started.promise);
+    const { app, conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush();
+    sendRole(conn, GUEST);
+    // A VideoConfig from the new host reaches ensureViewer() while the old start() is pending.
+    const internals = app as unknown as {
+      ensureViewer(): { canvas: unknown } | null;
+      displayCanvas: unknown;
+    };
+    const viewer = internals.ensureViewer()!;
+    expect(internals.displayCanvas).toBe(viewer.canvas);
+
+    started.resolve();
+    await flush();
+    expect(runtime.stop).toHaveBeenCalled(); // the stale release did run
+    expect(internals.displayCanvas).toBe(viewer.canvas); // and left the guest's canvas alone
+    expect(h.viewers).toBe(1);
+  });
+
   it('does not paint download progress for abandoned work', async () => {
     let progress: ((p: unknown) => void) | undefined;
     const gate = deferred<unknown>();
@@ -565,6 +620,116 @@ describe('hosting failure releases the role', () => {
     expect(h.conns).toHaveLength(1);
     expect(hasRuntimeOf(conn)).toBe(true);
     expect(h.streamers[0]!.stopped).toBeGreaterThan(0);
+  });
+
+  it('a terminal close during the failure cleanup does not reconnect or touch the hosting state', async () => {
+    const runtime = fakeRuntime();
+    runtime.start.mockRejectedValue(new Error('boom'));
+    const stopping = deferred();
+    runtime.stop.mockImplementation(() => stopping.promise); // slow cleanup
+    const { app, conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush(); // start() rejected; failHosting is now waiting on runtime.stop()
+    expect(runtime.stop).toHaveBeenCalled();
+
+    conn.opts.onState('closed', 'this account connected from another tab');
+    stopping.resolve();
+    await flush();
+
+    expect(h.conns).toHaveLength(1); // no new socket taking the room back from the other tab
+    const internals = app as unknown as { hosted: unknown; hostFailure: string | null; hello: { hasRuntime: boolean } };
+    expect(internals.hosted).not.toBeNull();
+    expect(internals.hostFailure).toBeNull();
+    expect(internals.hello.hasRuntime).toBe(true);
+    expect(calls('showMessage').at(-1)?.[0]).toBe('Disconnected');
+    expect(calls('showMessage').some((a) => Array.isArray(a[1]) && a[1].includes('Another player will be asked to host.'))).toBe(false);
+  });
+
+  it('a failure with the connection still current reconnects exactly once after a slow cleanup', async () => {
+    const runtime = fakeRuntime();
+    runtime.start.mockRejectedValue(new Error('boom'));
+    const stopping = deferred();
+    runtime.stop.mockImplementation(() => stopping.promise);
+    const { conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush();
+    expect(h.conns).toHaveLength(1); // still cleaning up
+    stopping.resolve();
+    await flush();
+    expect(h.conns).toHaveLength(2);
+    expect(hasRuntimeOf(h.conns[1]!)).toBe(false);
+  });
+
+  it('a throwing runtime.getAudioNode() after the runtime started releases everything and rejoins', async () => {
+    const runtime = fakeRuntime(false);
+    runtime.getAudioNode = () => {
+      throw new Error('no audio node');
+    };
+    const { app, conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush();
+    expect(runtime.start).toHaveBeenCalledTimes(1);
+    expect(runtime.stop).toHaveBeenCalled();
+    expect(runtime.dispose).toHaveBeenCalledTimes(1);
+    expect(h.composites[0]!.stopped).toBeGreaterThan(0);
+    expect(h.streamers).toHaveLength(0);
+    expect(h.conns).toHaveLength(2);
+    expect(hasRuntimeOf(h.conns[1]!)).toBe(false);
+    const internals = app as unknown as { runtime: unknown; hosting: boolean; displayCanvas: unknown; hostFailure: string | null };
+    expect(internals.runtime).toBeNull();
+    expect(internals.hosting).toBe(false);
+    expect(internals.displayCanvas).toBeNull();
+    expect(internals.hostFailure).toBe('no audio node');
+  });
+
+  it('a throw while setting up the host surface (before start) releases everything and rejoins', async () => {
+    const runtime = fakeRuntime();
+    runtime.getCanvas = () => {
+      throw new Error('no canvas');
+    };
+    const { app, conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush();
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.dispose).toHaveBeenCalledTimes(1);
+    expect(h.streamers).toHaveLength(0);
+    expect(h.conns).toHaveLength(2);
+    expect(hasRuntimeOf(h.conns[1]!)).toBe(false);
+    expect((app as unknown as { hostFailure: string | null }).hostFailure).toBe('no canvas');
+  });
+
+  it('a setup throw after the role was lost releases the runtime without giving up the capability', async () => {
+    const runtime = fakeRuntime();
+    const started = deferred();
+    runtime.start.mockImplementation(() => started.promise);
+    runtime.getAudioNode = () => {
+      throw new Error('late audio failure');
+    };
+    const { conn } = await playSession(() => runtime);
+    sendRole(conn, HOST);
+    await flush();
+    sendRole(conn, GUEST);
+    started.resolve();
+    await flush();
+    expect(h.conns).toHaveLength(1);
+    expect(hasRuntimeOf(conn)).toBe(true);
+    expect(runtime.stop).toHaveBeenCalled();
+    expect(runtime.dispose).not.toHaveBeenCalled(); // stale: released, not disposed
+  });
+
+  it('an unexpected loader abort while the work is current releases hosting instead of stranding the room', async () => {
+    const create = vi.fn(() => fakeRuntime());
+    h.loadImpl = () => Promise.reject(new HostedAssetsError('aborted', 'unexpected abort'));
+    const { app, conn } = await playSession(create);
+    sendRole(conn, HOST);
+    await flush();
+    expect(create).not.toHaveBeenCalled();
+    expect(h.conns).toHaveLength(2);
+    expect(hasRuntimeOf(h.conns[1]!)).toBe(false);
+    const internals = app as unknown as { hostFailure: string | null; loadingRuntime: unknown; downloadAbort: unknown };
+    expect(internals.hostFailure).toBe('unexpected abort');
+    expect(internals.loadingRuntime).toBeNull();
+    expect(internals.downloadAbort).toBeNull();
   });
 
   it('manual diagnostic mode keeps its runtime and does not give up hosting on a start failure', async () => {
