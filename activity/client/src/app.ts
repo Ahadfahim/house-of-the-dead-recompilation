@@ -51,6 +51,17 @@ export class App {
   /** Set by "Play": game data comes from the server and is fetched only if this client is elected host. */
   private hosted: { loader: HostedGameLoader; option: RuntimeOption } | null = null;
   private downloadAbort: AbortController | null = null;
+  /**
+   * Generation of hosted work (game-data download, runtime load/start, streamer boot). Bumped
+   * whenever that work must be abandoned: the role is lost, the connection is replaced or closed
+   * for good, hosting failed, or the app is disposed. Every async completion compares the
+   * generation it started under, so stale work can never install or start anything.
+   */
+  private hostGen = 0;
+  /** Runtime being loaded (not yet installed); disposed at once when its work is abandoned. */
+  private loadingRuntime: RuntimeAdapter | null = null;
+  /** Streamer whose encoders are booting (not yet installed). */
+  private startingStreamer: HostStreamer | null = null;
   private hostFailure: string | null = null;
   private progressView: { card: HTMLElement; bar: HTMLProgressElement; text: HTMLElement; file: HTMLElement } | null = null;
   private lastProgressPaint = 0;
@@ -267,6 +278,8 @@ export class App {
    * from the hello it now carries.
    */
   private connect(): void {
+    // A new connection re-earns its role from the server, so work begun under the old one is void.
+    this.abandonHostWork('connection replaced');
     const previous = this.conn;
     this.conn = null;
     previous?.close();
@@ -287,6 +300,7 @@ export class App {
   // ---- connection -----------------------------------------------------------------------
 
   private onConnState(state: ConnState, detail?: string): void {
+    if (this.disposed) return;
     switch (state) {
       case 'connecting':
         this.ui.setStatus('connecting…', 'warn');
@@ -305,6 +319,10 @@ export class App {
         this.ui.setStatus(detail ?? 'disconnected', 'bad');
         this.ui.log('error', `disconnected: ${detail ?? ''}`);
         this.ui.showMessage('Disconnected', [detail ?? 'The connection was closed.'], 'warn');
+        // Terminal (replaced by another tab, room full, protocol error): this page will never
+        // regain a role, so stop any pending or running hosted work right now.
+        this.abandonHostWork('connection closed');
+        this.releaseHostResources(this.runtime, true).catch(() => undefined);
         break;
     }
   }
@@ -322,7 +340,11 @@ export class App {
       case MessageType.Role: {
         const body = decodeJsonPayload(message);
         if (!isRolePayload(body)) return;
-        this.enqueue(() => this.applyRole(body));
+        // Losing (or never getting) the host role cancels pending hosted work right here,
+        // synchronously, instead of waiting behind it in the role queue.
+        if (body.role !== 'host') this.abandonHostWork(`role is now ${body.role}`);
+        const gen = this.hostGen;
+        this.enqueue(() => this.applyRole(body, gen));
         return;
       }
       case MessageType.Roster: {
@@ -388,18 +410,25 @@ export class App {
     });
   }
 
-  private async applyRole(role: RolePayload): Promise<void> {
+  private async applyRole(role: RolePayload, gen: number): Promise<void> {
     if (this.disposed) return;
+    // A host role that was superseded (by a later guest role, a replaced connection, ...) before
+    // its turn in the queue must not start anything.
+    if (role.role === 'host' && !this.isCurrent(gen)) return;
     const previous = this.role;
     this.role = role;
     this.ui.setRole(role.role, role.slot);
     this.ui.log('info', `role: ${role.role}, slot ${role.slot}`);
     if (role.role === 'host') {
-      if (this.runtime === null && this.hosted !== null) await this.loadHostedRuntime(this.hosted);
+      if (this.runtime === null && this.hosted !== null) await this.loadHostedRuntime(this.hosted, gen);
+      if (!this.isCurrent(gen)) {
+        this.updateInputMode();
+        return;
+      }
       if (this.runtime === null) {
         if (this.hosted !== null || this.hostFailure === null) this.ui.log('error', 'elected host but no runtime is loaded');
       } else if (!this.hosting) {
-        await this.startHosting(this.runtime);
+        await this.startHosting(this.runtime, gen);
       }
     } else {
       if (this.hosting) await this.stopHosting();
@@ -413,9 +442,101 @@ export class App {
 
   // ---- hosting --------------------------------------------------------------------------
 
-  private async startHosting(runtime: RuntimeAdapter): Promise<void> {
+  private isCurrent(gen: number): boolean {
+    return !this.disposed && gen === this.hostGen;
+  }
+
+  /**
+   * Void every in-flight piece of hosted work and release what it created so far: abort the
+   * game-data download, dispose a runtime that is still loading, stop encoders that are still
+   * booting. Synchronous and idempotent; it never waits on the role queue. A runtime that is
+   * already installed is left to its owner (stopHosting / releaseHostResources).
+   */
+  private abandonHostWork(reason: string): void {
+    const pending = this.downloadAbort !== null || this.loadingRuntime !== null || this.startingStreamer !== null;
+    this.hostGen++;
+    const abort = this.downloadAbort;
+    this.downloadAbort = null;
+    const loading = this.loadingRuntime;
+    this.loadingRuntime = null;
+    const streamer = this.startingStreamer;
+    this.startingStreamer = null;
+    if (pending) this.ui.log('info', `abandoning pending hosted work: ${reason}`);
+    abort?.abort();
+    this.quietly('dispose pending runtime', () => loading?.dispose());
+    this.quietly('stop pending streamer', () => streamer?.stop());
+  }
+
+  /** Run one cleanup step; a throwing step is logged and never prevents the following ones. */
+  private quietly(what: string, step: () => unknown): void {
+    try {
+      step();
+    } catch (error) {
+      this.ui.log('warn', `${what} failed: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Stop streaming and release the composite surface and overlay hook; optionally dispose the
+   * runtime too. Every step is isolated, so a runtime whose stop() throws still gets disposed.
+   */
+  private async releaseHostResources(runtime: RuntimeAdapter | null, disposeRuntime: boolean): Promise<void> {
+    this.hosting = false;
+    const streamer = this.streamer;
+    this.streamer = null;
+    const composite = this.composite;
+    this.composite = null;
+    this.quietly('stop streamer', () => streamer?.stop());
+    this.quietly('stop composite', () => composite?.stop());
+    this.quietly('clear overlay', () => runtime?.setOverlay?.(null));
+    try {
+      await runtime?.stop();
+    } catch (error) {
+      this.ui.log('warn', `runtime stop failed: ${(error as Error).message}`);
+    }
+    if (disposeRuntime) {
+      this.quietly('dispose runtime', () => runtime?.dispose());
+      if (this.runtime === runtime) this.runtime = null;
+    }
+    this.displayCanvas = null;
+  }
+
+  /**
+   * Hosting this client was elected for cannot work (game data, runtime start or encoder boot
+   * failed). Release everything it created and, for hosted ("Play") sessions, give the host
+   * capability back and reconnect so the server elects the next eligible participant. Work that
+   * was already abandoned is ignored: it must not release a replacement session.
+   */
+  private async failHosting(gen: number, title: string, error: unknown, cause: 'load' | 'start'): Promise<void> {
+    if (!this.isCurrent(gen)) return;
+    const message = hostedErrorText(error);
+    const hosted = this.hosted;
+    const conn = this.conn;
+    this.ui.log('error', `${cause === 'load' ? 'hosted game load' : 'hosting'} failed: ${message}`);
+    // Claim the failure: nothing started under this generation may continue.
+    this.abandonHostWork('hosting failed');
+    await this.releaseHostResources(this.runtime, hosted !== null);
+    if (this.disposed) return;
+    if (hosted === null) {
+      // Manual diagnostic mode (picked folder / fixture): the user chose this runtime; keep it.
+      this.ui.showMessage(title, [message], 'warn');
+      return;
+    }
+    // A newer session (retry, replaced connection) owns hello and the connection now.
+    if (this.hosted !== hosted || this.conn !== conn) return;
+    this.hostFailure = message;
+    this.hosted = null;
+    this.hello = { hasRuntime: false };
+    this.ui.showMessage(title, [message, 'Another player will be asked to host.'], 'warn');
+    this.connect();
+  }
+
+  private async startHosting(runtime: RuntimeAdapter, gen: number): Promise<void> {
     const ctx = this.audioContext;
-    if (ctx === null) return;
+    if (ctx === null) {
+      await this.failHosting(gen, 'Cannot host the stream', new Error('Audio is unavailable in this page.'), 'start');
+      return;
+    }
     this.viewer?.dispose();
     this.viewer = null;
 
@@ -439,23 +560,31 @@ export class App {
     const unsubStatus =
       typeof statusSource.onStatus === 'function'
         ? statusSource.onStatus((text) => {
+            if (!this.isCurrent(gen)) return;
             this.ui.showMessage('Starting game', [text]);
             this.ui.log('info', `runtime: ${text}`);
           })
         : undefined;
+    const unsubscribe = (): void => {
+      if (typeof unsubStatus === 'function') this.quietly('unsubscribe status', unsubStatus);
+    };
     try {
       await runtime.start();
     } catch (error) {
-      if (typeof unsubStatus === 'function') unsubStatus();
-      this.composite?.stop();
-      this.composite = null;
-      runtime.setOverlay?.(null);
-      await runtime.stop().catch(() => undefined);
-      this.ui.showMessage('Cannot start runtime', [(error as Error).message], 'warn');
-      this.ui.log('error', `runtime start failed: ${(error as Error).message}`);
+      unsubscribe();
+      if (!this.isCurrent(gen)) {
+        await this.releaseHostResources(runtime, false);
+        return;
+      }
+      await this.failHosting(gen, 'Cannot start runtime', error, 'start');
       return;
     }
-    if (typeof unsubStatus === 'function') unsubStatus();
+    unsubscribe();
+    if (!this.isCurrent(gen)) {
+      // Abandoned while the runtime was starting: do not boot encoders for it.
+      await this.releaseHostResources(runtime, false);
+      return;
+    }
 
     const streamer = new HostStreamer({
       canvas: display,
@@ -466,13 +595,24 @@ export class App {
       log: (level, message) => this.ui.log(level, message),
       beforeCapture: () => this.composite?.draw(),
     });
+    this.startingStreamer = streamer;
     try {
       await streamer.start();
     } catch (error) {
-      streamer.stop();
-      await runtime.stop();
-      this.ui.showMessage('Cannot host the stream', [(error as Error).message], 'warn');
-      this.ui.log('error', `hosting failed: ${(error as Error).message}`);
+      this.quietly('stop streamer', () => streamer.stop());
+      if (this.startingStreamer === streamer) this.startingStreamer = null;
+      if (!this.isCurrent(gen)) {
+        await this.releaseHostResources(runtime, false);
+        return;
+      }
+      await this.failHosting(gen, 'Cannot host the stream', error, 'start');
+      return;
+    }
+    if (this.startingStreamer === streamer) this.startingStreamer = null;
+    if (!this.isCurrent(gen)) {
+      // Abandoned while the encoders were booting: shut them down again.
+      this.quietly('stop streamer', () => streamer.stop());
+      await this.releaseHostResources(runtime, false);
       return;
     }
     this.streamer = streamer;
@@ -482,14 +622,7 @@ export class App {
   }
 
   private async stopHosting(): Promise<void> {
-    this.hosting = false;
-    this.streamer?.stop();
-    this.streamer = null;
-    this.composite?.stop();
-    this.composite = null;
-    this.runtime?.setOverlay?.(null);
-    await this.runtime?.stop();
-    this.displayCanvas = null;
+    await this.releaseHostResources(this.runtime, false);
     this.ui.log('info', 'stopped hosting');
   }
 
@@ -544,9 +677,13 @@ export class App {
   // ---- hosted game data -----------------------------------------------------------------
 
   /** Download (or restore from cache) the game data and load it into a fresh runtime. Only the elected host gets here. */
-  private async loadHostedRuntime(hosted: { loader: HostedGameLoader; option: RuntimeOption }): Promise<void> {
+  private async loadHostedRuntime(hosted: { loader: HostedGameLoader; option: RuntimeOption }, gen: number): Promise<void> {
+    if (!this.isCurrent(gen)) return;
     const ctx = this.audioContext;
-    if (ctx === null || this.disposed) return;
+    if (ctx === null) {
+      await this.failHosting(gen, 'Could not load the game', new Error('Audio is unavailable in this page.'), 'load');
+      return;
+    }
     const abort = new AbortController();
     this.downloadAbort = abort;
     this.progressView = null;
@@ -554,34 +691,40 @@ export class App {
     try {
       this.ui.showMessage('Preparing the game', ['You are the host. Getting the game data…']);
       this.ui.log('info', 'elected host: loading hosted game data');
-      const { source, stats } = await hosted.loader.load((p) => this.showDownloadProgress(p), abort.signal);
+      const { source, stats } = await hosted.loader.load((p) => {
+        if (this.isCurrent(gen)) this.showDownloadProgress(p);
+      }, abort.signal);
+      // Abandoned while downloading: create nothing.
+      if (!this.isCurrent(gen) || abort.signal.aborted) return;
       this.ui.log(
         'info',
         `game data ready: ${Math.round(stats.downloadedBytes / MB)} MB downloaded, ${Math.round(stats.cachedBytes / MB)} MB from the browser cache`,
       );
+      if (stats.cacheEvicted > 0) this.ui.log('warn', `${stats.cacheEvicted} cached file(s) failed verification and were downloaded again`);
       if (stats.cacheNote !== null) this.ui.log('warn', `game data not cached: ${stats.cacheNote}`);
       this.ui.showMessage('Loading', [`Loading ${hosted.option.label}…`]);
       runtime = hosted.option.create();
+      this.loadingRuntime = runtime;
       await runtime.load(source, { audioContext: ctx });
-      if (this.disposed) {
+      if (!this.isCurrent(gen) || this.loadingRuntime !== runtime) {
+        // Abandoned while loading (abandonHostWork already disposed it; dispose is idempotent).
         runtime.dispose();
+        runtime = null;
         return;
       }
+      this.loadingRuntime = null;
       this.runtime = runtime;
+      runtime = null; // installed: owned by this.runtime from here on
       this.hostFailure = null;
     } catch (error) {
-      runtime?.dispose();
-      if (this.disposed || (error instanceof HostedAssetsError && error.code === 'aborted')) return;
-      this.hostFailure = hostedErrorText(error);
-      this.ui.log('error', `hosted game load failed: ${this.hostFailure}`);
-      // Give up the host role: the server elects the next participant that can host.
-      this.hosted = null;
-      this.hello = { hasRuntime: false };
-      this.ui.showMessage('Could not load the game', [this.hostFailure, 'Another player will be asked to host.'], 'warn');
-      this.connect();
+      this.quietly('dispose runtime', () => runtime?.dispose());
+      runtime = null;
+      if (!this.isCurrent(gen) || (error instanceof HostedAssetsError && error.code === 'aborted')) return;
+      await this.failHosting(gen, 'Could not load the game', error, 'load');
     } finally {
       if (this.downloadAbort === abort) this.downloadAbort = null;
-      this.progressView = null;
+      if (runtime !== null && this.loadingRuntime === runtime) this.loadingRuntime = null;
+      if (this.isCurrent(gen)) this.progressView = null;
     }
   }
 
@@ -709,7 +852,7 @@ export class App {
     if (this.disposed) return;
     this.disposed = true;
     if (this.statsTimer !== null) clearInterval(this.statsTimer);
-    this.downloadAbort?.abort();
+    this.abandonHostWork('app disposed');
     this.input.detach();
     this.conn?.close();
     this.streamer?.stop();

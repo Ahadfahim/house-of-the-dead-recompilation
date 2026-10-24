@@ -107,12 +107,87 @@ describe('hosted game download', () => {
   it('drops cached files of an older version and ignores a cached file with the wrong size', async () => {
     const world = await makeWorld(GAME);
     const cache = new MemoryAssetCache();
+    const cfg = world.manifest.files.find((f) => f.path === 'THOTD.CFG')!;
     cache.entries.set('oldversion/THOTD.EXE', new Blob(['old']));
-    cache.entries.set(`${world.manifest.version}/THOTD.CFG`, new Blob(['truncated-wrong-size!!']));
+    cache.entries.set(MemoryAssetCache.key(world.manifest.version, cfg), new Blob(['truncated-wrong-size!!']));
     await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
     expect([...cache.entries.keys()].some((k) => k.startsWith('oldversion/'))).toBe(false);
     expect(world.requests.some((r) => r.endsWith('/THOTD.CFG'))).toBe(true);
-    expect(await cache.entries.get(`${world.manifest.version}/THOTD.CFG`)!.text()).toBe('cfg');
+    expect(await cache.entries.get(MemoryAssetCache.key(world.manifest.version, cfg))!.text()).toBe('cfg');
+  });
+
+  it('re-hashes cached files: same-size corruption is evicted, refetched and never returned', async () => {
+    const world = await makeWorld(GAME);
+    const cache = new MemoryAssetCache();
+    await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
+    const cfg = world.manifest.files.find((f) => f.path === 'THOTD.CFG')!;
+    const key = MemoryAssetCache.key(world.manifest.version, cfg);
+    const corrupt = new Uint8Array(world.content.get('THOTD.CFG')!);
+    corrupt[0] = corrupt[0]! ^ 0xff;
+    expect(corrupt.length).toBe(cfg.size);
+    cache.entries.set(key, new Blob([corrupt as unknown as BlobPart]));
+    world.requests.length = 0;
+
+    const result = await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
+
+    // Only the corrupted file is downloaded again; every other file still comes from the cache.
+    expect(world.requests).toEqual([assetUrl(DEFAULT_ASSETS_BASE_URL, world.manifest.version, 'THOTD.CFG')]);
+    expect(result.cacheEvicted).toBe(1);
+    expect(result.downloadedBytes).toBe(cfg.size);
+    expect(result.cachedBytes).toBe(world.manifest.totalBytes - cfg.size);
+    const delivered = result.files.find((f) => f.path === 'THOTD.CFG')!;
+    expect(new Uint8Array(await delivered.blob.arrayBuffer())).toEqual(world.content.get('THOTD.CFG'));
+    // The cache entry was repaired for the next launch.
+    expect(new Uint8Array(await cache.entries.get(key)!.arrayBuffer())).toEqual(world.content.get('THOTD.CFG'));
+    world.requests.length = 0;
+    const warm = await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
+    expect(world.requests).toEqual([]);
+    expect(warm.cacheEvicted).toBe(0);
+  });
+
+  it('never passes corrupt cached bytes on, even when the repair download fails', async () => {
+    const world = await makeWorld(GAME, (path) => (path === 'THOTD.CFG' ? new Response('', { status: 500 }) : null));
+    const cache = new MemoryAssetCache();
+    const cfg = world.manifest.files.find((f) => f.path === 'THOTD.CFG')!;
+    cache.entries.set(MemoryAssetCache.key(world.manifest.version, cfg), new Blob(['xyz']));
+    const error = (await downloadGameAssets({
+      manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast,
+    }).catch((e: unknown) => e)) as HostedAssetsError;
+    expect(error).toBeInstanceOf(HostedAssetsError);
+    expect(cache.entries.has(MemoryAssetCache.key(world.manifest.version, cfg))).toBe(false);
+  });
+
+  it('keys cache entries by content hash, so a changed file of the same size under one version is not reused', async () => {
+    const world = await makeWorld(GAME);
+    const cache = new MemoryAssetCache();
+    await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
+    const cfg = world.manifest.files.find((f) => f.path === 'THOTD.CFG')!;
+    const changed = { ...cfg, sha256: await sha(bytes('CFG')) };
+    expect(await cache.get(world.manifest.version, cfg)).not.toBeNull();
+    expect(await cache.get(world.manifest.version, changed)).toBeNull();
+  });
+
+  it('CacheStorageAssetCache: hash-on-read evicts a same-size corrupt Response through Cache Storage', async () => {
+    const world = await makeWorld(GAME);
+    const store = new Map<string, Uint8Array>();
+    const opened = {
+      match: async (key: string) => (store.has(key) ? new Response(store.get(key) as unknown as BodyInit) : undefined),
+      put: async (key: string, response: Response) => void store.set(key, new Uint8Array(await response.arrayBuffer())),
+      keys: async () => [...store.keys()].map((k) => ({ url: k })),
+      delete: async (key: string) => store.delete(key),
+    };
+    const storage = { keys: async () => [], delete: async () => true, open: async () => opened } as unknown as CacheStorage;
+    const cache = new CacheStorageAssetCache(storage);
+    await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
+    expect(store.size).toBe(fileCount);
+    const key = [...store.keys()].find((k) => k.endsWith('/THOTD.CFG'))!;
+    expect(key).toContain(world.manifest.files.find((f) => f.path === 'THOTD.CFG')!.sha256);
+    store.set(key, bytes('CFG'));
+    world.requests.length = 0;
+    const result = await downloadGameAssets({ manifest: world.manifest, baseUrl: DEFAULT_ASSETS_BASE_URL, fetchImpl: world.fetchImpl, cache, ...fast });
+    expect(world.requests).toEqual([assetUrl(DEFAULT_ASSETS_BASE_URL, world.manifest.version, 'THOTD.CFG')]);
+    expect(result.cacheEvicted).toBe(1);
+    expect(new TextDecoder().decode(store.get(key))).toBe('cfg');
   });
 
   it('rejects content whose hash differs, never caches it, and names the file', async () => {

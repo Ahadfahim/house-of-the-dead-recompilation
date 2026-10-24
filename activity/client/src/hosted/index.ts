@@ -22,7 +22,7 @@ export interface HostedLoaderOptions {
 export interface HostedLoadResult {
   source: RuntimeSource;
   manifest: AssetManifest;
-  stats: Pick<DownloadResult, 'downloadedBytes' | 'cachedBytes' | 'cacheStored' | 'cacheNote'>;
+  stats: Pick<DownloadResult, 'downloadedBytes' | 'cachedBytes' | 'cacheStored' | 'cacheEvicted' | 'cacheNote'>;
 }
 
 /**

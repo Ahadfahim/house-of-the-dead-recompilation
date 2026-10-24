@@ -25,6 +25,8 @@ export interface DownloadResult {
   cachedBytes: number;
   /** Files stored in the browser cache by this run. */
   cacheStored: number;
+  /** Cached copies that failed their SHA-256 check, were evicted and downloaded again. */
+  cacheEvicted: number;
   /** Why the cache could not be used (quota, blocked storage), if it could not. */
   cacheNote: string | null;
 }
@@ -95,6 +97,7 @@ export async function downloadGameAssets(options: DownloadOptions): Promise<Down
   const result = new Map<string, Blob>();
   let downloadedBytes = 0;
   let cacheStored = 0;
+  let cacheEvicted = 0;
 
   const fetchOnce = async (file: AssetManifestFile): Promise<Blob> => {
     let counted = 0;
@@ -176,12 +179,21 @@ export async function downloadGameAssets(options: DownloadOptions): Promise<Down
     if (cache !== null && cacheNote === null) {
       const cached = await cache.get(manifest.version, file);
       if (cached !== null) {
-        result.set(file.path, cached);
-        progress.bytesDone += file.size;
-        progress.cachedBytes += file.size;
-        progress.filesDone++;
-        emit(file.path);
-        return;
+        // The cache is not trusted: a stored copy can keep its size and still be corrupt. Hash the
+        // very Blob that is handed on, so the verified bytes and the delivered bytes are the same.
+        const intact = (await hash(await cached.arrayBuffer())) === file.sha256;
+        throwIfAborted();
+        if (intact) {
+          result.set(file.path, cached);
+          progress.bytesDone += file.size;
+          progress.cachedBytes += file.size;
+          progress.filesDone++;
+          emit(file.path);
+          return;
+        }
+        // Evict the bad entry and fall through to a normal verified download (which re-stores it).
+        cacheEvicted++;
+        await cache.delete(manifest.version, file);
       }
     }
     let lastError: unknown;
@@ -229,6 +241,7 @@ export async function downloadGameAssets(options: DownloadOptions): Promise<Down
     downloadedBytes,
     cachedBytes: progress.cachedBytes,
     cacheStored,
+    cacheEvicted,
     cacheNote,
   };
 }
