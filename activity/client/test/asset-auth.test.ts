@@ -209,6 +209,86 @@ describe('createAuthorizedFetch', () => {
       expect((await later).status).toBe(200);
     });
 
+    /** Grant requests that ignore their signal: each settles only when the test says so, like a provider that lags behind its abort. */
+    function laggingGrant() {
+      const state = {
+        calls: 0,
+        signals: [] as AbortSignal[],
+        resolve: [] as (() => void)[],
+        reject: [] as (() => void)[],
+      };
+      const request: AssetGrantRequest = (signal) => {
+        state.calls++;
+        const token = `g${state.calls}`;
+        state.signals.push(signal);
+        return new Promise<AssetGrant>((res, rej) => {
+          state.resolve.push(() => res({ token, ttlMs: TTL }));
+          state.reject.push(() => rej(new Error('aborted')));
+        });
+      };
+      return { request, state };
+    }
+
+    it('a new request right after the last waiter aborts starts its own grant request, even before the cancelled one settles', async () => {
+      const { request, state } = laggingGrant();
+      const server = serverFor(new Set(['g2']));
+      const wrapped = createAuthorizedFetch(request, server.base);
+      const a = new AbortController();
+      const first = wrapped('/a', { signal: a.signal });
+      await tick();
+      a.abort();
+      const retry = wrapped('/b'); // same turn: the cancelled grant request has not rejected yet
+      await tick();
+      expect(state.signals[0]!.aborted).toBe(true);
+      expect(state.signals[1]!.aborted).toBe(false);
+      expect(state.calls).toBe(2);
+      state.resolve[1]!();
+      expect((await retry).status).toBe(200);
+      state.reject[0]!(); // the cancelled request finally settles
+      await expect(first).rejects.toMatchObject({ code: 'aborted' });
+      expect(server.seen).toEqual([expect.objectContaining({ url: '/b', auth: 'Bearer g2' })]);
+      expect(state.calls).toBe(2);
+    });
+
+    it('a cancelled grant request that still succeeds late does not replace the grant a newer request stored', async () => {
+      const { request, state } = laggingGrant();
+      const server = serverFor(new Set(['g2']));
+      const wrapped = createAuthorizedFetch(request, server.base);
+      const a = new AbortController();
+      const first = wrapped('/a', { signal: a.signal });
+      await tick();
+      a.abort();
+      await expect(first).rejects.toMatchObject({ code: 'aborted' });
+      const second = wrapped('/b');
+      await tick();
+      state.resolve[1]!();
+      expect((await second).status).toBe(200);
+      state.resolve[0]!(); // g1 arrives after the abort, after g2 is already held
+      await tick();
+      expect((await wrapped('/c')).status).toBe(200);
+      expect(server.seen.map((s) => s.auth)).toEqual(['Bearer g2', 'Bearer g2']);
+      expect(state.calls).toBe(2); // g1 was neither used nor "renewed" around
+    });
+
+    it('a cancelled grant request that succeeds late is discarded, not stored for the next caller', async () => {
+      const { request, state } = laggingGrant();
+      const server = serverFor(new Set(['g2']));
+      const wrapped = createAuthorizedFetch(request, server.base);
+      const a = new AbortController();
+      const first = wrapped('/a', { signal: a.signal });
+      await tick();
+      a.abort();
+      await expect(first).rejects.toMatchObject({ code: 'aborted' });
+      state.resolve[0]!();
+      await tick();
+      const next = wrapped('/b');
+      await tick();
+      expect(state.calls).toBe(2);
+      state.resolve[1]!();
+      expect((await next).status).toBe(200);
+      expect(server.seen.map((s) => s.auth)).toEqual(['Bearer g2']);
+    });
+
     it('an abort while the file request is in flight is the base fetch abort, with no renewal or retry', async () => {
       const { request, state } = grantSource();
       let sent = 0;

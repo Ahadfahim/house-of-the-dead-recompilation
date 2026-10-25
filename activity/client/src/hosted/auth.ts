@@ -60,6 +60,8 @@ interface Refresh {
   promise: Promise<Held>;
   waiters: number;
   controller: AbortController;
+  /** Set when the last waiter left: the request is abandoned and its outcome must not be used. */
+  canceled: boolean;
 }
 
 /**
@@ -88,10 +90,13 @@ export function createAuthorizedFetch(
     const entry: Refresh = {
       controller,
       waiters: 0,
+      canceled: false,
       promise: request(controller.signal).then(
         (grant) => {
           const next: Held = { token: grant.token, renewAt: now() + grant.ttlMs - renewLeadMs(grant.ttlMs) };
-          held = next;
+          // A provider may still resolve after its request was cancelled; that late grant must not
+          // replace what a newer request has stored.
+          if (!entry.canceled) held = next;
           return next;
         },
         (error: unknown) => {
@@ -104,6 +109,13 @@ export function createAuthorizedFetch(
     };
     entry.promise.then(clear, clear);
     return entry;
+  };
+
+  /** Abandon a refresh nobody waits for. It is detached at once, so the next caller starts a new request instead of joining the dying one. */
+  const cancelRefresh = (entry: Refresh): void => {
+    entry.canceled = true;
+    if (refresh === entry) refresh = null;
+    entry.controller.abort();
   };
 
   const awaitRefresh = (signal: AbortSignal | undefined): Promise<Held> => {
@@ -119,7 +131,7 @@ export function createAuthorizedFetch(
         settled = true;
         leave();
         // The last caller to walk away cancels the shared request; the others keep waiting.
-        if (--entry.waiters === 0) entry.controller.abort();
+        if (--entry.waiters === 0) cancelRefresh(entry);
         reject(new HostedAssetsError('aborted', 'Game data download was cancelled.'));
       };
       if (signal?.aborted === true) {
