@@ -190,18 +190,19 @@ describe('loadGamePack', () => {
 });
 
 describe('/api/game-assets', () => {
-  it('serves the manifest and files byte for byte, with immutable caching keyed by version', async () => {
+  it('serves the manifest and files byte for byte, with private revalidated caching', async () => {
     const base = await serve({ HOD1_GAME_PACK_DIR: pack });
     const manifestResponse = await fetch(`${base}/api/game-assets/manifest`);
     expect(manifestResponse.status).toBe(200);
-    expect(manifestResponse.headers.get('cache-control')).toBe('no-cache');
+    expect(manifestResponse.headers.get('cache-control')).toBe('private, no-cache');
     const manifest = parseAssetManifest(await manifestResponse.json());
 
     for (const file of manifest.files) {
       const url = `${base}/api/game-assets/v/${manifest.version}/${file.path.split('/').map(encodeURIComponent).join('/')}`;
       const response = await fetch(url);
       expect(response.status, file.path).toBe(200);
-      expect(response.headers.get('cache-control')).toContain('immutable');
+      expect(response.headers.get('cache-control')).toBe('private, no-cache');
+      expect(response.headers.get('vary')).toBe('Authorization');
       expect(response.headers.get('content-type')).toBe('application/octet-stream');
       const body = Buffer.from(await response.arrayBuffer());
       expect(body.length).toBe(file.size);

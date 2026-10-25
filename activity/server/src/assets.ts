@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { AssetManifestError, isSafeAssetPath, parseAssetManifest, type AssetManifest } from '@hod1/shared';
+import { isDirectLocalRequest } from './auth';
+import type { ServerConfig } from './config';
+import { GrantError, parseBearer, verifyAssetGrant } from './grant';
 import type { Logger } from './logger';
 
 /**
@@ -89,7 +92,7 @@ export interface GameAssetsState {
 }
 
 /** Resolve the configured pack at startup. Never throws: a broken pack disables the routes with a clear error. */
-export function initGameAssets(packDir: string | null, logger: Logger, bindsLoopback: boolean): GameAssetsState {
+export function initGameAssets(packDir: string | null, logger: Logger): GameAssetsState {
   if (packDir === null) {
     return {
       pack: null,
@@ -105,11 +108,6 @@ export function initGameAssets(packDir: string | null, logger: Logger, bindsLoop
     logger.info(
       `hosted game data enabled: version ${pack.manifest.version}, ${pack.manifest.files.length} files, ${pack.manifest.totalBytes} bytes`,
     );
-    if (!bindsLoopback) {
-      logger.warn(
-        'hosted game data is served without per-user authorization: use only for a private preview, not a public deployment.',
-      );
-    }
     return { pack, problem: null };
   } catch (error) {
     const message = error instanceof GamePackError ? error.message : 'game pack could not be loaded';
@@ -118,35 +116,95 @@ export function initGameAssets(packDir: string | null, logger: Logger, bindsLoop
   }
 }
 
-/** Router mounted at /api/game-assets. */
+/** Success responses are per-user private data: never shared-cacheable, always revalidated with credentials. */
+function setPrivateHeaders(res: Response): void {
+  res.setHeader('Cache-Control', 'private, no-cache');
+  res.setHeader('Vary', 'Authorization');
+}
+
+function setNoStore(res: Response): void {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Authorization');
+}
+
+/** Error body written with res.end so Express adds no ETag: error responses carry no validators. */
+function sendError(res: Response, status: number, body: Record<string, string>): void {
+  setNoStore(res);
+  res.status(status).setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(res.req.method === 'HEAD' ? undefined : JSON.stringify(body));
+}
+
+export interface AssetGuardDeps {
+  config: Pick<ServerConfig, 'dev' | 'appId' | 'ticketSecret'>;
+  state: GameAssetsState;
+  now: () => number;
+}
+
+/**
+ * Authorization for every /api/game-assets request (manifest, files; GET, HEAD, ranges and
+ * conditional requests alike) - it runs before any file or conditional-response logic.
+ *
+ * Production requires a valid asset grant bound to this application and the loaded pack version.
+ * The only bypass is dev mode (which the config refuses together with Discord credentials) AND a
+ * strictly direct local request. A loopback peer or listen address alone proves nothing: tunnels
+ * and reverse proxies connect from 127.0.0.1, so they are never exempt.
+ */
+export function createAssetGuard(deps: AssetGuardDeps): express.RequestHandler {
+  const { config, state, now } = deps;
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (config.dev && isDirectLocalRequest(req)) {
+      next();
+      return;
+    }
+    setNoStore(res);
+    const token = parseBearer(req.headers.authorization);
+    // Without a pack there is no version to bind to; admitted users learn that from the grant endpoint.
+    if (token === null || state.pack === null) {
+      const code = token === null ? 'grant_missing' : 'grant_malformed';
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      sendError(res, 401, { error: code, message: 'A valid game data grant is required.' });
+      return;
+    }
+    try {
+      verifyAssetGrant(config.ticketSecret, token, now(), { app: config.appId, ver: state.pack.manifest.version });
+    } catch (error) {
+      const code = error instanceof GrantError ? error.code : 'grant_malformed';
+      res.setHeader('WWW-Authenticate', `Bearer error="invalid_token"`);
+      sendError(res, 401, { error: code, message: 'The game data grant is not valid; request a new one.' });
+      return;
+    }
+    // Authorized: the route sets the success cache policy.
+    res.removeHeader('Cache-Control');
+    next();
+  };
+}
+
+/** Router mounted at /api/game-assets, behind createAssetGuard. */
 export function createGameAssetsRouter(state: GameAssetsState): express.Router {
   const router = express.Router();
 
   router.get('/manifest', (_req, res) => {
     if (state.pack === null) {
       const problem = state.problem!;
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(problem.status).json({ error: problem.code, message: problem.message });
+      sendError(res, problem.status, { error: problem.code, message: problem.message });
       return;
     }
     // Revalidated every time (ETag), so a re-prepared pack is noticed immediately.
-    res.setHeader('Cache-Control', 'no-cache');
+    setPrivateHeaders(res);
     res.json(state.pack.manifest);
   });
 
-  // GET /v/<version>/<path...>: the version in the URL makes every response immutable.
+  // GET /v/<version>/<path...>: the version in the URL pins the content; the grant pins the viewer.
   router.get('/v/:version/*rest', (req, res) => {
     const pack = state.pack;
     if (pack === null) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(state.problem!.status).json({ error: state.problem!.code, message: state.problem!.message });
+      sendError(res, state.problem!.status, { error: state.problem!.code, message: state.problem!.message });
       return;
     }
     const version = req.params.version;
     const rest = (req.params as unknown as { rest?: string[] }).rest;
     if (version !== pack.manifest.version) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(404).json({ error: 'stale_version', message: 'Game data version changed; reload the manifest.' });
+      sendError(res, 404, { error: 'stale_version', message: 'Game data version changed; reload the manifest.' });
       return;
     }
     const segments = Array.isArray(rest) ? rest : [];
@@ -156,21 +214,24 @@ export function createGameAssetsRouter(state: GameAssetsState): express.Router {
     const absolute = clean ? pack.resolve(relative) : null;
     const entry = absolute === null ? undefined : pack.manifest.files.find((f) => f.path === relative);
     if (absolute === null || entry === undefined) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(404).json({ error: 'not_found' });
+      sendError(res, 404, { error: 'not_found' });
       return;
     }
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    setPrivateHeaders(res);
     res.setHeader('ETag', `"${entry.sha256}"`);
     res.sendFile(absolute, { dotfiles: 'allow', etag: false, lastModified: false, cacheControl: false }, (err) => {
-      if (err !== undefined && err !== null && !res.headersSent) res.status(404).json({ error: 'not_found' });
+      if (err === undefined || err === null || res.headersSent) return;
+      // A failed send must not leave the success validators behind: a 404 stays uncacheable and unpinned.
+      for (const name of ['ETag', 'Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'Last-Modified']) {
+        res.removeHeader(name);
+      }
+      sendError(res, 404, { error: 'not_found' });
     });
   });
 
   router.use((_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(404).json({ error: 'not_found' });
+    sendError(res, 404, { error: 'not_found' });
   });
   return router;
 }

@@ -22,6 +22,8 @@ export interface ServerConfig {
   /** True when the ticket secret was generated for this process only. */
   ticketSecretEphemeral: boolean;
   ticketTtlMs: number;
+  /** Lifetime of a hosted-game-data grant (renewed by the client; separate from the single-use ticket). */
+  assetGrantTtlMs: number;
   allowedOrigins: string[];
   staticDir: string | null;
   /** Directory containing staged `berrry/` and `hod1/` runtime bundles (`<repoRoot>/runtime/dist` by default). */
@@ -142,6 +144,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ticketSecret: secretText !== '' ? Buffer.from(secretText, 'utf8') : randomBytes(32),
     ticketSecretEphemeral: secretText === '',
     ticketTtlMs: intFrom(env.HOD1_TICKET_TTL_SECONDS, 60, 'HOD1_TICKET_TTL_SECONDS', 1) * 1000,
+    assetGrantTtlMs: intFrom(env.HOD1_ASSET_GRANT_TTL_SECONDS, 600, 'HOD1_ASSET_GRANT_TTL_SECONDS', 30) * 1000,
     allowedOrigins: (env.HOD1_ALLOWED_ORIGINS ?? '')
       .split(',')
       .map((s) => s.trim())

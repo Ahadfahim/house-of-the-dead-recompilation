@@ -1,4 +1,5 @@
 import type { AssetManifest } from '@hod1/shared';
+import { createAuthorizedFetch, type AssetGrantRequest } from './auth';
 import { createBrowserCache, type AssetCache } from './cache';
 import { downloadGameAssets, type DownloadProgress, type DownloadResult } from './download';
 import { HostedAssetsError } from './errors';
@@ -7,6 +8,7 @@ import { createHostedSource } from './source';
 import type { RuntimeSource } from '../runtime/types';
 
 export { CacheStorageAssetCache, MemoryAssetCache, createBrowserCache, type AssetCache } from './cache';
+export { AssetGrantError, createAuthorizedFetch, type AssetGrant, type AssetGrantRequest } from './auth';
 export { downloadGameAssets, sha256Hex, type DownloadProgress, type DownloadResult } from './download';
 export { HostedAssetsError, type HostedAssetsErrorCode } from './errors';
 export { DEFAULT_ASSETS_BASE_URL, assetUrl, fetchManifest } from './manifest';
@@ -17,6 +19,13 @@ export interface HostedLoaderOptions {
   fetchImpl?: FetchFn;
   /** Pass null to disable caching; omitted means the browser's Cache Storage when usable. */
   cache?: AssetCache | null;
+  /**
+   * Source of the short-lived game-data grant. Present when the server requires one (inside
+   * Discord); every manifest and file request then carries it in an Authorization header.
+   */
+  assetGrant?: AssetGrantRequest;
+  /** Injectable clock for grant renewal (tests). */
+  now?: () => number;
 }
 
 export interface HostedLoadResult {
@@ -37,7 +46,8 @@ export class HostedGameLoader {
 
   constructor(options: HostedLoaderOptions = {}) {
     this.baseUrl = options.baseUrl ?? DEFAULT_ASSETS_BASE_URL;
-    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    const base: FetchFn = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.fetchImpl = createAuthorizedFetch(options.assetGrant, base, options.now !== undefined ? { now: options.now } : {});
     this.cache = options.cache === undefined ? createBrowserCache() : options.cache;
   }
 

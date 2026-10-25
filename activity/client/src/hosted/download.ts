@@ -1,7 +1,7 @@
 import type { AssetManifest, AssetManifestFile } from '@hod1/shared';
 import type { AssetCache } from './cache';
 import { HostedAssetsError } from './errors';
-import { assetUrl, type FetchFn } from './manifest';
+import { assetUrl, unauthorizedFailure, type FetchFn } from './manifest';
 
 export interface DownloadProgress {
   filesDone: number;
@@ -113,9 +113,11 @@ export async function downloadGameAssets(options: DownloadOptions): Promise<Down
           ...(signal !== undefined ? { signal } : {}),
         });
       } catch (error) {
+        if (error instanceof HostedAssetsError) throw error;
         throwIfAborted();
         throw new HostedAssetsError('network', `Network error while downloading ${file.path} (${(error as Error).message}).`, file.path);
       }
+      if (response.status === 401) throw await unauthorizedFailure(response, file.path);
       if (response.status === 404) {
         await response.body?.cancel().catch(() => undefined);
         throw new HostedAssetsError('stale-version', `${file.path} is not available for this game data version.`, file.path);

@@ -238,7 +238,7 @@ export class App {
   private async beginHosted(option: RuntimeOption): Promise<void> {
     // The AudioContext must be created inside the click gesture, before any await.
     this.openAudio();
-    const loader = new HostedGameLoader();
+    const loader = this.createHostedLoader();
     this.ui.showMessage('Checking game data', ['Contacting the game server…']);
     try {
       await loader.prepare();
@@ -250,6 +250,13 @@ export class App {
     this.hosted = { loader, option };
     this.hello = { hasRuntime: true, runtimeLabel: option.label };
     this.startSession();
+  }
+
+  /** A loader that authorizes its game-data requests through the session (a no-op in local dev). */
+  private createHostedLoader(): HostedGameLoader {
+    const session = this.session;
+    const grant = session?.requestAssetGrant?.bind(session);
+    return new HostedGameLoader(grant === undefined ? {} : { assetGrant: grant });
   }
 
   private openAudio(): AudioContext {
@@ -772,7 +779,7 @@ export class App {
     const original = runtimeOptions().find((o) => o.id === 'original');
     if (original === undefined || !original.available) return;
     this.hostFailure = null;
-    this.hosted = { loader: new HostedGameLoader(), option: original };
+    this.hosted = { loader: this.createHostedLoader(), option: original };
     this.hello = { hasRuntime: true, runtimeLabel: original.label };
     this.ui.showMessage('Connecting', ['Rejoining the room…']);
     this.connect();

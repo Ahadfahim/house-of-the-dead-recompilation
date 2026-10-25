@@ -5,6 +5,7 @@ export type HostedAssetsErrorCode =
   | 'network'
   | 'http'
   | 'stale-version'
+  | 'unauthorized'
   | 'size-mismatch'
   | 'integrity'
   | 'unsupported'
