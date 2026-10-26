@@ -193,6 +193,30 @@ test('Hod1Runtime: stop() and dispose() during start() promptly reject waitForGu
   }
 });
 
+test('Hod1Runtime: start() fails fast when the runtime frame is refused (X-Frame-Options/frame-ancestors under a cross-origin top frame)', async () => {
+  const env = installDomStubs();
+  try {
+    // A refused frame has no accessible document, so no status line ever appears.
+    const body = globalThis.document.body;
+    const append = body.appendChild;
+    body.appendChild = (el) => {
+      append(el);
+      el.contentDocument = null;
+      el.contentWindow = null;
+      return el;
+    };
+    const rt = new Hod1Runtime({ baseUrl: 'http://127.0.0.1:8095/berrry/' });
+    await rt.load(makeFakeFileList(), { audioContext: null });
+    const t0 = Date.now();
+    await assert.rejects(rt.start(), /could not be loaded in this frame/i);
+    assert.ok(Date.now() - t0 < 10_000, 'a refused frame must not wait out the 180s start timeout');
+    assert.ok(env.appendedFrames[0].removed, 'the refused frame is removed');
+    rt.dispose();
+  } finally {
+    env.restore();
+  }
+});
+
 test('Hod1Runtime: load() configures hod1Gamebios, cdAudio track map, relativeMouse=false, and setInput() forwards P1 menu mouse events', async () => {
   const env = installDomStubs();
   try {

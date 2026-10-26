@@ -18,6 +18,8 @@ export const EMBED_APP_ID = 'hod1_local';
 const WIDTH = 640;
 const HEIGHT = 480;
 const START_TIMEOUT_MS = 180_000;
+/** Consecutive 250ms polls with an inaccessible runtime frame before start() gives up (~2s). */
+const BLOCKED_FRAME_POLLS = 8;
 
 export interface Hod1RuntimeOptions {
   /** URL of the staged berrry bundle directory (runtime/dist/berrry/), same origin as the page. */
@@ -395,11 +397,20 @@ export class Hod1Runtime implements RuntimeAdapter {
     return !!apps && apps.some((a) => a?.wine?.running === true);
   }
 
+  private frameDocumentBlocked(frame: HTMLIFrameElement): boolean {
+    try {
+      return frame.contentDocument === null;
+    } catch {
+      return true;
+    }
+  }
+
   private waitForGuest(frame: EmbedFrame): Promise<void> {
     return new Promise((resolve, reject) => {
       const startedAt = performance.now();
       let lastStatus = '';
       let settled = false;
+      let blockedPolls = 0;
       const done = (error?: Error): void => {
         if (settled) return;
         settled = true;
@@ -420,6 +431,15 @@ export class Hod1Runtime implements RuntimeAdapter {
           this.options.onStatus?.(status);
         }
         if (this.guestRunning()) return done();
+        // A same-origin frame always has a document. null (or a throw) for a sustained time means the
+        // page was refused (X-Frame-Options / frame-ancestors / CSP, e.g. under Discord's cross-origin
+        // top frame), so no status will ever appear: fail now instead of waiting out the full timeout.
+        blockedPolls = this.frameDocumentBlocked(frame) ? blockedPolls + 1 : 0;
+        if (blockedPolls >= BLOCKED_FRAME_POLLS) {
+          return done(new Error(
+            'Hod1Runtime: the runtime page could not be loaded in this frame (blocked by a frame policy such as X-Frame-Options or frame-ancestors)',
+          ));
+        }
         const launch = win?.__wineDirectLaunch?.launch?.status;
         if (launch === 'failed' || launch === 'cancelled') {
           return done(new Error(`Hod1Runtime: the game failed to launch (${status || launch})`));

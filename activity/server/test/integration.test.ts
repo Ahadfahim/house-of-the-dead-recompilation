@@ -392,7 +392,10 @@ describe('DEV mode end-to-end relay', () => {
 
       const pageRes = await fetch(`http://127.0.0.1:${server.port}/runtime/berrry/index.html`);
       expect(pageRes.status).toBe(200);
-      expect(pageRes.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+      // The runtime page is framed by the Activity, whose top frame is discord.com: a SAMEORIGIN
+      // X-Frame-Options (checked against every ancestor) or a frame-ancestors CSP would block it.
+      expect(pageRes.headers.get('x-frame-options')).toBeNull();
+      expect(pageRes.headers.get('content-security-policy') ?? '').not.toContain('frame-ancestors');
       expect(pageRes.headers.get('cache-control')).toContain('no-cache');
       expect(await pageRes.text()).toContain('<canvas id="screen">');
 

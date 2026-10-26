@@ -29,7 +29,9 @@ function asString(value: unknown, maxLength: number): string | null {
 }
 
 function setRuntimeHeaders(res: Response, filePath: string): void {
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  // No X-Frame-Options here: Chromium checks SAMEORIGIN against every ancestor, and inside Discord the
+  // top frame is discord.com, so it would block the host's own runtime iframe (the Activity page itself
+  // is served without it for the same reason).
   if (filePath.endsWith('.wasm')) {
     res.setHeader('Content-Type', 'application/wasm');
   } else if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) {

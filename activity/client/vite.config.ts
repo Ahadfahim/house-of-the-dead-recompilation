@@ -80,7 +80,6 @@ function createRuntimeMiddleware() {
     const contentType = MIME_BY_EXT[ext] ?? 'application/octet-stream';
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     if (ext === '.html' || candidate.endsWith('build-info.js') || candidate.endsWith('BUILD.json')) {
       res.setHeader('Cache-Control', 'no-cache');
     }
