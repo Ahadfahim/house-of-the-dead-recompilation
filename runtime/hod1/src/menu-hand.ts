@@ -14,11 +14,13 @@
  * its second copy of the position stay consistent. The addresses belong to the one THOTD.EXE that
  * load() verifies by hash.
  *
- * The game drains the relative queue asynchronously, so at any instant the hand lags the cursor by
- * the deltas still sitting in that queue. Those are the pointer's own movement, not an offset: the
- * error is therefore measured against where the hand WILL be once the queue (real moves and our own
- * earlier corrections alike) has been integrated, using the game's clamp. A correction is queued
- * only when that projected error is real, so it can neither double a pending move nor chase one.
+ * The game takes the pointer's relative motion from berrry's GetDeviceState accumulators at its own
+ * pace and adds it to the hand a frame or so later, so at any instant the hand trails the cursor by
+ * motion that is still on its way (measured on the real game: 20-55 ms from the accumulator being
+ * emptied to the hand moving). Mistaking that trail for an offset and "correcting" it applies the
+ * pointer's own movement a second time: a fast move overshoots and clamps into the corner. So an
+ * error is only acted on once the pointer, the accumulators and the hand have all been unchanged for
+ * QUIET_MS, i.e. once everything in flight has been integrated and what is left is a real offset.
  */
 
 /** Guest virtual addresses in THOTD.EXE (image base 0x400000). */
@@ -36,23 +38,15 @@ const HAND_MAX_Y = HEIGHT - 3;
 /** The hand clamps short of the cursor's own range, so tiny gaps are not a mismatch. */
 const SETTLED_PX = 3;
 /**
- * The same projected error must be seen on two ticks at least this far apart before it is trusted.
- * A record the game has taken off the queue but not yet added to its counter shows up as a transient
- * error of exactly that record; it is gone within the game's next frames, whereas a real offset is
- * permanent, so a few frames of agreement separate the two.
+ * Pointer, accumulators and hand must all have been unchanged this long before an error counts. It
+ * has to exceed the game's accumulator-to-hand latency (20-55 ms measured), not a pointer idle time.
  */
-const CONFIRM_MS = 48;
+const QUIET_MS = 100;
 /** How long a queued correction may take to show up in the hand before it counts as ignored. */
 const CONSUME_WAIT_MS = 300;
 /** Corrections that moved nothing before we conclude the game is not reading the mouse right now. */
 const MAX_UNCONSUMED = 3;
 const UNCONSUMED_RETRY_MS = 2000;
-
-/** Relative motion queued for the game but not yet drained into its counter, oldest first. */
-export interface PendingMotion {
-  x: number[];
-  y: number[];
-}
 
 /** What the adapter needs from the berrry page; each call is cheap and side-effect free except `queue`. */
 export interface MenuHandHost {
@@ -60,17 +54,10 @@ export interface MenuHandHost {
   readInt32(va: number): number | null;
   /** The renderer's absolute cursor in picture pixels (what the game's cursor should equal). */
   cursor(): { x: number; y: number } | null;
-  /** The relative DirectInput motion the game has not drained yet; null if it cannot be read consistently. */
-  pending(): PendingMotion | null;
+  /** Relative motion queued for the game that it has not taken yet; null if it cannot be read. */
+  pending(): { x: number; y: number } | null;
   /** Queue one relative DirectInput motion, as a physical mouse move of (dx, dy) would. */
   queue(dx: number, dy: number): void;
-}
-
-/** Where a clamped counter ends up after integrating `deltas` in order. */
-function project(start: number, deltas: number[], max: number): number {
-  let value = start;
-  for (const delta of deltas) value = Math.min(max, Math.max(0, value + delta));
-  return value;
 }
 
 export class MenuHandSync {
@@ -80,7 +67,8 @@ export class MenuHandSync {
   private lastPlayState: number | null = null;
   /** True once a non-(0,0) hand has been seen in this menu session, so (0,0) is a real position. */
   private menuSeen = false;
-  private lastError: { dx: number; dy: number; at: number } | null = null;
+  private last: { handX: number; handY: number; cursorX: number; cursorY: number } | null = null;
+  private changedAt = -Infinity;
 
   constructor(private readonly host: MenuHandHost) {}
 
@@ -90,7 +78,8 @@ export class MenuHandSync {
     this.unconsumed = 0;
     this.lastPlayState = null;
     this.menuSeen = false;
-    this.lastError = null;
+    this.last = null;
+    this.changedAt = -Infinity;
   }
 
   /** Call once per animation frame. Returns true when it queued a correction. */
@@ -102,7 +91,7 @@ export class MenuHandSync {
       this.unconsumed = 0;
       this.lastInjected = null;
       this.menuSeen = false;
-      this.lastError = null;
+      this.last = null;
     }
     // Gameplay aims through the gun; the hand counter is frozen there and nothing reads our deltas.
     if (state === PLAYING_STATE) return false;
@@ -112,39 +101,41 @@ export class MenuHandSync {
     const cursor = this.host.cursor();
     const pending = this.host.pending();
     if (handX === null || handY === null || !cursor || !pending) {
-      this.lastError = null;
+      this.last = null;
       return false;
     }
     // Outside the picture it is not the menu hand.
     if (handX < 0 || handY < 0 || handX > WIDTH || handY > HEIGHT) {
-      this.lastError = null;
+      this.last = null;
       return false;
     }
     // (0, 0) is the not-yet-initialised title screen, but once a menu hand has been seen it is just
     // the corner the hand can legitimately be clamped into.
-    if (handX === 0 && handY === 0 && !this.menuSeen) return false;
+    if (handX === 0 && handY === 0 && !this.menuSeen) {
+      this.last = null;
+      return false;
+    }
     this.menuSeen = true;
+
+    // Anything moving (pointer, queued motion, hand) restarts the quiet period.
+    const last = this.last;
+    if (
+      !last || pending.x !== 0 || pending.y !== 0 ||
+      last.handX !== handX || last.handY !== handY || last.cursorX !== cursor.x || last.cursorY !== cursor.y
+    ) {
+      this.changedAt = now;
+    }
+    this.last = { handX, handY, cursorX: cursor.x, cursorY: cursor.y };
 
     if (this.lastInjected && (handX !== this.lastInjected.handX || handY !== this.lastInjected.handY)) {
       this.unconsumed = 0;
       this.lastInjected = null;
     }
+    if (now - this.changedAt < QUIET_MS) return false;
 
-    const dx = cursor.x - project(handX, pending.x, HAND_MAX_X);
-    const dy = cursor.y - project(handY, pending.y, HAND_MAX_Y);
-    if (Math.abs(dx) <= SETTLED_PX && Math.abs(dy) <= SETTLED_PX) {
-      this.lastError = null;
-      return false;
-    }
-
-    // The game can have taken a record off the queue without having added it to the counter yet, which
-    // shows up as a one-off error. A real offset persists, so wait for the same error twice.
-    const seen = this.lastError;
-    if (!seen || seen.dx !== dx || seen.dy !== dy) {
-      this.lastError = { dx, dy, at: now };
-      return false;
-    }
-    if (now - seen.at < CONFIRM_MS) return false;
+    const dx = cursor.x - handX;
+    const dy = cursor.y - handY;
+    if (Math.abs(dx) <= SETTLED_PX && Math.abs(dy) <= SETTLED_PX) return false;
 
     // Our own correction is in flight until the hand moves; do not stack another on top of it.
     if (this.lastInjected && now - this.lastAttemptAt < CONSUME_WAIT_MS) return false;
@@ -155,7 +146,6 @@ export class MenuHandSync {
 
     this.lastAttemptAt = now;
     this.lastInjected = { handX, handY };
-    this.lastError = null;
     this.unconsumed++;
     this.host.queue(dx, dy);
     return true;

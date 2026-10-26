@@ -7,17 +7,18 @@ const MAX_Y = 477;
 const clamp = (v, max) => Math.min(max, Math.max(0, v));
 
 /**
- * A stand-in for the guest. A pointer move updates the absolute cursor at once and queues the same
- * relative delta; the game drains that queue `drainMs` later and integrates it into its own clamped
- * hand counter (after a further `integrateMs`, the time between taking a record off the queue and
- * adding it to the counter). Corrections queued by the sync travel through the very same queue.
+ * A stand-in for the guest that models what was measured on the real game. A pointer move sets the
+ * absolute cursor at once and adds the same relative delta to the GetDeviceState accumulators (what
+ * `pending()` reads). The game polls every `pollMs`, takes the accumulators (exchanges them with 0)
+ * and adds what it took to its own clamped hand counter `lagMs` later (20-55 ms measured between
+ * the accumulator emptying and the hand moving). Corrections travel through the same accumulators.
  */
 function fakeGame({
-  hand = { x: 5, y: 5 }, cursor = { x: 320, y: 240 }, state = 9, drains = true, drainMs = 40, integrateMs = 0,
+  hand = { x: 5, y: 5 }, cursor = { x: 320, y: 240 }, state = 9, drains = true, pollMs = 32, lagMs = 40,
 } = {}) {
   const game = {
     hand: { ...hand }, cursor: { ...cursor }, state, drains, now: 0, queueCalls: 0,
-    queued: [], inFlight: [], injected: [], trace: [],
+    acc: { x: 0, y: 0 }, inFlight: [], injected: [], trace: [],
   };
   game.host = {
     readInt32(va) {
@@ -27,28 +28,32 @@ function fakeGame({
       throw new Error(`unexpected read ${va.toString(16)}`);
     },
     cursor: () => ({ ...game.cursor }),
-    pending: () => ({ x: game.queued.map((e) => e.dx).filter(Boolean), y: game.queued.map((e) => e.dy).filter(Boolean) }),
+    pending: () => ({ ...game.acc }),
     queue(dx, dy) {
       game.queueCalls++;
       game.injected.push({ dx, dy, at: game.now });
-      game.queued.push({ dx, dy, at: game.now });
+      game.acc.x += dx;
+      game.acc.y += dy;
     },
   };
-  // The browser path: the cursor jumps and the matching relative delta enters the queue.
+  // The browser path: the cursor jumps and the matching relative delta enters the accumulators.
   game.movePointer = (x, y) => {
-    const dx = x - game.cursor.x;
-    const dy = y - game.cursor.y;
+    game.acc.x += x - game.cursor.x;
+    game.acc.y += y - game.cursor.y;
     game.cursor = { x, y };
-    game.queued.push({ dx, dy, at: game.now });
   };
-  game.drain = () => {
-    if (game.drains) {
-      const ready = game.queued.filter((e) => game.now - e.at >= drainMs);
-      game.queued = game.queued.filter((e) => game.now - e.at < drainMs);
-      for (const e of ready) game.inFlight.push({ ...e, at: game.now });
+  game.step = (dt) => {
+    const before = game.now;
+    game.now += dt;
+    // The game's poll lands on multiples of pollMs; the taken motion reaches the hand lagMs later.
+    if (game.drains && Math.floor(game.now / pollMs) > Math.floor(before / pollMs)) {
+      if (game.acc.x || game.acc.y) game.inFlight.push({ dx: game.acc.x, dy: game.acc.y, at: game.now });
+      game.acc = { x: 0, y: 0 };
+    } else if (!game.drains) {
+      game.acc = { x: 0, y: 0 };
     }
-    const done = game.inFlight.filter((e) => game.now - e.at >= integrateMs);
-    game.inFlight = game.inFlight.filter((e) => game.now - e.at < integrateMs);
+    const done = game.inFlight.filter((e) => game.now - e.at >= lagMs);
+    game.inFlight = game.inFlight.filter((e) => game.now - e.at < lagMs);
     for (const e of done) {
       game.hand.x = clamp(game.hand.x + e.dx, MAX_X);
       game.hand.y = clamp(game.hand.y + e.dy, MAX_Y);
@@ -61,8 +66,7 @@ function fakeGame({
 function run(game, sync, ms) {
   let injected = 0;
   for (let t = 0; t < ms; t += 16) {
-    game.now += 16;
-    game.drain();
+    game.step(16);
     if (sync.tick(game.now)) injected++;
     game.trace.push({ at: game.now, x: game.hand.x, y: game.hand.y });
   }
@@ -84,15 +88,22 @@ function settledAt(x, y, opts = {}) {
   return fakeGame({ hand: { x, y }, cursor: { x, y }, ...opts });
 }
 
-test('menu hand starts at (5,5) while the pointer is at the centre: the hand is pulled onto the pointer', () => {
+const POLLS = [16, 33, 50];
+const LAGS = [0, 16, 32, 48, 60];
+function everyTiming(body) {
+  for (const pollMs of POLLS) for (const lagMs of LAGS) body({ pollMs, lagMs }, `poll ${pollMs} lag ${lagMs}`);
+}
+
+test('menu hand starts at (5,5) while the pointer is at the centre: the hand is pulled onto the pointer once', () => {
   const game = fakeGame();
   const sync = new MenuHandSync(game.host);
-  run(game, sync, 600);
+  run(game, sync, 800);
   assert.deepEqual(game.hand, { x: 320, y: 240 });
   assert.equal(game.queueCalls, 1);
+  assert.deepEqual({ dx: game.injected[0].dx, dy: game.injected[0].dy }, { dx: 315, dy: 235 });
 });
 
-test('the hand follows the pointer all the way to the far corner instead of keeping the entry offset', () => {
+test('the hand follows the pointer to the far corner instead of keeping the entry offset', () => {
   // The user's bug: slow sweep centre -> bottom-right left the hand ~300 px up-left of the pointer.
   const game = fakeGame();
   const sync = new MenuHandSync(game.host);
@@ -105,124 +116,109 @@ test('the hand follows the pointer all the way to the far corner instead of keep
   assert.ok(Math.abs(game.hand.y - game.cursor.y) <= 3, `y ${game.hand.y} vs ${game.cursor.y}`);
 });
 
-test('the entry offset is corrected while the pointer is still moving, not only once it stops', () => {
-  const game = fakeGame();
-  const sync = new MenuHandSync(game.host);
-  for (let i = 1; i <= 40; i++) {
-    game.movePointer(320 + i * 4, 240 + i * 2);
-    run(game, sync, 16);
-  }
-  assert.ok(game.queueCalls >= 1);
-  // Mid-motion the hand is only the drain lag (a couple of 4 px steps) behind the pointer.
-  assert.ok(Math.abs(game.hand.x - game.cursor.x) <= 40, `x ${game.hand.x} vs ${game.cursor.x}`);
-  assert.ok(Math.abs(game.hand.y - game.cursor.y) <= 20, `y ${game.hand.y} vs ${game.cursor.y}`);
-  run(game, sync, 400);
-  assert.ok(Math.abs(game.hand.x - game.cursor.x) <= 3);
-  assert.ok(Math.abs(game.hand.y - game.cursor.y) <= 3);
-});
-
 // ---- the race Native QA found in c7d8795 -------------------------------------------------------
 
 test('a fast move on an aligned hand is not doubled: no correction, no overshoot (479,359 -> 575,383)', () => {
-  // c7 measured 479,359 -> 637,407 -> 575,383: the pending physical delta was corrected a second time.
-  const game = settledAt(479, 359, { drainMs: 60 });
-  const sync = new MenuHandSync(game.host);
-  run(game, sync, 200);
-  game.trace.length = 0;
-  game.movePointer(575, 383);
-  const injected = run(game, sync, 600);
-  assert.equal(injected, 0);
-  assert.equal(game.queueCalls, 0);
-  assert.deepEqual(game.hand, { x: 575, y: 383 });
-  assertNoOvershoot(game.trace, { x: 479, y: 359 }, { x: 575, y: 383 });
+  everyTiming((timing, label) => {
+    const game = settledAt(479, 359, timing);
+    const sync = new MenuHandSync(game.host);
+    run(game, sync, 400);
+    game.trace.length = 0;
+    game.movePointer(575, 383);
+    run(game, sync, 800);
+    assert.equal(game.queueCalls, 0, label);
+    assert.deepEqual(game.hand, { x: 575, y: 383 }, label);
+    assertNoOvershoot(game.trace, { x: 479, y: 359 }, { x: 575, y: 383 });
+  });
 });
 
 test('a large jump after an outer resize does not clamp the hand into the corner (575,383 -> 223,167)', () => {
-  // c7 measured 575,383 -> 0,0 and then never recovered, because (0,0) was taken for the title screen.
-  const game = settledAt(575, 383, { drainMs: 60 });
-  const sync = new MenuHandSync(game.host);
-  run(game, sync, 200);
-  game.trace.length = 0;
-  game.movePointer(223, 167);
-  const injected = run(game, sync, 600);
-  assert.equal(injected, 0);
-  assert.deepEqual(game.hand, { x: 223, y: 167 });
-  assertNoOvershoot(game.trace, { x: 575, y: 383 }, { x: 223, y: 167 });
-  assert.ok(game.trace.every((p) => p.x !== 0 && p.y !== 0));
+  everyTiming((timing, label) => {
+    const game = settledAt(575, 383, timing);
+    const sync = new MenuHandSync(game.host);
+    run(game, sync, 400);
+    game.trace.length = 0;
+    game.movePointer(223, 167);
+    run(game, sync, 800);
+    assert.equal(game.queueCalls, 0, label);
+    assert.deepEqual(game.hand, { x: 223, y: 167 }, label);
+    assertNoOvershoot(game.trace, { x: 575, y: 383 }, { x: 223, y: 167 });
+    assert.ok(game.trace.every((p) => p.x > 0 || p.y > 0), label);
+  });
 });
 
-test('the same fast moves stay clean at every plausible drain latency', () => {
-  for (const drainMs of [0, 16, 40, 80, 150, 250]) {
-    for (const integrateMs of [0, 16, 32]) {
-      const game = settledAt(479, 359, { drainMs, integrateMs });
-      const sync = new MenuHandSync(game.host);
-      run(game, sync, 200);
-      game.trace.length = 0;
-      game.movePointer(575, 383);
-      run(game, sync, 20);
-      game.movePointer(223, 167);
-      run(game, sync, 800);
-      assert.equal(game.queueCalls, 0, `drain ${drainMs} integrate ${integrateMs}`);
-      assert.deepEqual(game.hand, { x: 223, y: 167 }, `drain ${drainMs} integrate ${integrateMs}`);
-      assertNoOvershoot(game.trace, { x: 223, y: 167 }, { x: 575, y: 383 });
+test('a constant-velocity sweep never triggers a correction while the hand trails it by the game latency', () => {
+  // Identical (cursor - hand) on consecutive frames is exactly what a trailing hand looks like; a
+  // rule that confirms an error by seeing it twice would "correct" this and double the motion.
+  everyTiming((timing, label) => {
+    const game = settledAt(100, 100, timing);
+    const sync = new MenuHandSync(game.host);
+    run(game, sync, 300);
+    for (let i = 1; i <= 80; i++) {
+      game.movePointer(100 + i * 6, 100 + i * 4);
+      run(game, sync, 16);
     }
-  }
+    assert.equal(game.queueCalls, 0, label);
+    run(game, sync, 800);
+    assert.equal(game.queueCalls, 0, label);
+    assert.deepEqual(game.hand, game.cursor, label);
+  });
 });
 
-test('a real offset behind a pending move is corrected once, by the missing amount only', () => {
-  // Entry offset (-315,-235) and then a fast move: the correction covers the offset, not the move.
-  const game = fakeGame({ hand: { x: 5, y: 5 }, cursor: { x: 320, y: 240 }, drainMs: 60 });
-  const sync = new MenuHandSync(game.host);
-  game.movePointer(575, 383);
-  run(game, sync, 600);
-  assert.equal(game.queueCalls, 1);
-  assert.deepEqual(game.injected.map(({ dx, dy }) => ({ dx, dy })), [{ dx: 315, dy: 235 }]);
-  assert.deepEqual(game.hand, { x: 575, y: 383 });
+test('bursts of fast jumps, one frame apart, are never corrected and end exactly on the pointer', () => {
+  everyTiming((timing, label) => {
+    const game = settledAt(320, 240, timing);
+    const sync = new MenuHandSync(game.host);
+    run(game, sync, 300);
+    for (const [x, y] of [[480, 120], [90, 400], [610, 60], [30, 450], [320, 348]]) {
+      game.movePointer(x, y);
+      run(game, sync, 16);
+    }
+    run(game, sync, 800);
+    assert.equal(game.queueCalls, 0, label);
+    assert.deepEqual(game.hand, { x: 320, y: 348 }, label);
+  });
 });
 
-test('a record taken off the queue but not yet added to the counter is not mistaken for an offset', () => {
-  // Torn read: pending is already empty but the hand has not moved. The error appears for a single
-  // frame; a real offset would persist.
-  const game = settledAt(479, 359, { drainMs: 16, integrateMs: 20 });
+test('nothing is corrected while motion is still in the accumulators, even when the hand is far off', () => {
+  const game = fakeGame({ hand: { x: 5, y: 5 }, cursor: { x: 5, y: 5 }, pollMs: 100000, lagMs: 0 });
   const sync = new MenuHandSync(game.host);
   run(game, sync, 200);
-  game.movePointer(575, 383);
-  const injected = run(game, sync, 400);
-  assert.equal(injected, 0);
-  assert.deepEqual(game.hand, { x: 575, y: 383 });
-});
-
-test('pending moves are projected through the game clamp, not added blindly', () => {
-  // A queued push past the corner followed by a pull back: the hand really ends up well short of
-  // where unclamped arithmetic would put it, and that is exactly what the cursor says too.
-  const game = settledAt(600, 450, { drainMs: 60 });
-  const sync = new MenuHandSync(game.host);
-  game.movePointer(639, 479);
   game.movePointer(500, 400);
-  run(game, sync, 600);
-  // The clamp loses 2 px of the first push, so the hand ends 2 px right/below the cursor: within tolerance.
-  assert.ok(Math.abs(game.hand.x - 500) <= 3 && Math.abs(game.hand.y - 400) <= 3, JSON.stringify(game.hand));
-  assert.equal(game.queueCalls, 0);
+  // The game has not polled yet: the whole move still sits in the accumulators.
+  assert.equal(run(game, sync, 400), 0);
+  assert.deepEqual(game.acc, { x: 495, y: 395 });
 });
 
-test('one correction is applied once even though the game takes a long time to drain it', () => {
-  const game = fakeGame({ drainMs: 120 });
-  const sync = new MenuHandSync(game.host);
-  run(game, sync, 700);
-  assert.equal(game.queueCalls, 1);
-  assert.deepEqual(game.hand, { x: 320, y: 240 });
+test('a real offset behind a move is corrected once, by exactly the missing amount, only after the motion settles', () => {
+  everyTiming((timing, label) => {
+    const game = fakeGame({ hand: { x: 100, y: 100 }, cursor: { x: 300, y: 250 }, ...timing });
+    const sync = new MenuHandSync(game.host);
+    game.movePointer(400, 300);
+    run(game, sync, 800);
+    assert.equal(game.queueCalls, 1, label);
+    assert.deepEqual({ dx: game.injected[0].dx, dy: game.injected[0].dy }, { dx: 200, dy: 150 }, label);
+    assert.ok(game.injected[0].at >= 100, `${label}: corrected at ${game.injected[0].at} ms, before the quiet period`);
+    assert.deepEqual(game.hand, { x: 400, y: 300 }, label);
+  });
 });
-
-// ---- (0,0) -------------------------------------------------------------------------------------
 
 test('a hand clamped into the corner after the menu was seen is a real position and is corrected', () => {
   const game = fakeGame({ hand: { x: 320, y: 240 }, cursor: { x: 320, y: 240 } });
   const sync = new MenuHandSync(game.host);
-  run(game, sync, 100);
+  run(game, sync, 300);
   game.hand = { x: 0, y: 0 };
-  game.cursor = { x: 223, y: 167 };
-  run(game, sync, 600);
-  assert.deepEqual(game.hand, { x: 223, y: 167 });
+  run(game, sync, 800);
+  assert.deepEqual(game.hand, { x: 320, y: 240 });
+  assert.equal(game.queueCalls, 1);
+});
+
+test('one correction is applied once even though the game takes a long time to take it', () => {
+  const game = fakeGame({ pollMs: 200, lagMs: 150 });
+  const sync = new MenuHandSync(game.host);
+  run(game, sync, 1500);
+  assert.deepEqual(game.hand, { x: 320, y: 240 });
+  assert.equal(game.queueCalls, 1);
 });
 
 test('nothing is injected on the title screen, where the hand counter is still (0,0)', () => {
@@ -254,9 +250,6 @@ test('a hand counter outside the picture is not the menu hand', () => {
 
 test('a game that ignores the deltas is retried a bounded number of times, then left alone', () => {
   const game = fakeGame({ drains: false });
-  // An ignoring game never drains, so pending would pile up; model it as one that discards the queue.
-  const original = game.drain;
-  game.drain = () => { original(); game.queued = []; };
   const sync = new MenuHandSync(game.host);
   run(game, sync, 1900);
   assert.equal(game.queueCalls, 3);
@@ -267,8 +260,6 @@ test('a game that ignores the deltas is retried a bounded number of times, then 
 
 test('leaving gameplay for the menu re-arms the sync with a fresh budget', () => {
   const game = fakeGame({ drains: false });
-  const original = game.drain;
-  game.drain = () => { original(); if (!game.drains) game.queued = []; };
   const sync = new MenuHandSync(game.host);
   run(game, sync, 1000);
   assert.equal(game.queueCalls, 3);
@@ -277,15 +268,15 @@ test('leaving gameplay for the menu re-arms the sync with a fresh budget', () =>
   game.state = 9;
   game.drains = true;
   game.hand = { x: 5, y: 5 };
-  run(game, sync, 600);
+  run(game, sync, 800);
   assert.deepEqual(game.hand, { x: 320, y: 240 });
 });
 
-test('an unreadable guest or queue (no memory yet, torn read) is a no-op', () => {
+test('an unreadable guest or accumulator (no memory yet) is a no-op', () => {
   const none = new MenuHandSync({ readInt32: () => null, cursor: () => null, pending: () => null, queue: () => assert.fail('must not queue') });
   assert.equal(none.tick(1000), false);
   const game = fakeGame();
-  const torn = new MenuHandSync({ ...game.host, pending: () => null, queue: () => assert.fail('must not queue') });
-  assert.equal(torn.tick(1000), false);
-  assert.equal(torn.tick(1100), false);
+  const unread = new MenuHandSync({ ...game.host, pending: () => null, queue: () => assert.fail('must not queue') });
+  assert.equal(unread.tick(1000), false);
+  assert.equal(unread.tick(1500), false);
 });
