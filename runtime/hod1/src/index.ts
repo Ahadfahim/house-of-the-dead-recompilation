@@ -20,6 +20,9 @@ const WIDTH = 640;
 const HEIGHT = 480;
 /** Preferred load address of THOTD.EXE; berrry maps guest virtual address v to GUEST_BASE + v - this. */
 const GUEST_IMAGE_BASE = 0x400000;
+/** berrry's shared DirectInput mouse queue: 4 header words, a 64-slot ring, 3 overflow words. */
+const DI_RING_SLOTS = 64;
+const DI_QUEUE_WORDS = 4 + DI_RING_SLOTS + 3;
 const START_TIMEOUT_MS = 180_000;
 /** Consecutive 250ms polls with an inaccessible runtime frame before start() gives up (~2s). */
 const BLOCKED_FRAME_POLLS = 8;
@@ -376,7 +379,6 @@ export class Hod1Runtime implements RuntimeAdapter {
           canvas.dispatchEvent(new MouseEventCtor('mouseup', upInit));
           win.dispatchEvent(new MouseEventCtor('mouseup', upInit));
         }
-        if (clampedX !== this.lastP1MouseX || clampedY !== this.lastP1MouseY) this.menuHand.noteMove(performance.now());
         this.lastP1MouseX = clampedX;
         this.lastP1MouseY = clampedY;
         this.lastP1MouseDown = primaryDown;
@@ -433,6 +435,39 @@ export class Hod1Runtime implements RuntimeAdapter {
       cursor: () => {
         const r = this.guestApp()?.wine?.renderer;
         return r && Number.isFinite(r._mouseX) && Number.isFinite(r._mouseY) ? { x: r._mouseX as number, y: r._mouseY as number } : null;
+      },
+      pending: () => {
+        const r = this.guestApp()?.wine?.renderer;
+        const memory = r?.wasmMemory ?? this.guestApp()?.wine?.memory;
+        const diBase = this.win()?.RegionMap?.BASE?.DI_MOUSE_INPUT_STATE;
+        if (!memory || typeof diBase !== 'number' || diBase % 4 !== 0) return null;
+        if (memory.buffer.byteLength < diBase + DI_QUEUE_WORDS * 4) return null;
+        const words = new Int32Array(memory.buffer, diBase, DI_QUEUE_WORDS);
+        const shared = typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer;
+        const load = (i: number): number => (shared ? Atomics.load(words, i) : words[i] ?? 0);
+        // Layout (renderer-input.js): [0,1] GetDeviceState accumulators, [2] head, [3] tail, then the
+        // 64-slot ring of packed records (type in the high nibble, 5 = X and 6 = Y over a signed 28-bit
+        // delta), then the X/Y/wheel overflow words the game consumes after the ring.
+        const head = load(2) >>> 0;
+        const tail = load(3) >>> 0;
+        const count = (tail - head) >>> 0;
+        if (count > DI_RING_SLOTS) return null;
+        const x: number[] = [];
+        const y: number[] = [];
+        for (let i = 0; i < count; i++) {
+          const record = load(4 + ((head + i) & (DI_RING_SLOTS - 1)));
+          const delta = (record << 4) >> 4;
+          const type = record >>> 28;
+          if (type === 5) x.push(delta);
+          else if (type === 6) y.push(delta);
+        }
+        const overflowX = load(4 + DI_RING_SLOTS);
+        const overflowY = load(5 + DI_RING_SLOTS);
+        if (overflowX) x.push(overflowX);
+        if (overflowY) y.push(overflowY);
+        // The game drains from another thread: if the head moved while we read, the copy is torn.
+        if ((load(2) >>> 0) !== head) return null;
+        return { x, y };
       },
       queue: (dx, dy) => {
         const r = this.guestApp()?.wine?.renderer;

@@ -80,6 +80,18 @@ pwsh -File scripts/build-runtime.ps1
   - Converts 16-bit `aimX`/`aimY` (`0..65535`) to normalized `[0, 1]` coordinates and forwards `{ x, y, trigger: input.trigger || input.reload, start: input.start, offscreen: input.reload }` to `hod1Input.set(slot, ...)`.
   - When `slot === 1`, also dispatches absolute DOM `mousemove`, `mousedown`, and `mouseup` events on the iframe's `#screen` canvas for primary trigger clicks (`input.trigger && !input.reload`), allowing the outer Activity or demo page to click through Title -> Main Menu -> Arcade without raw iframe pointer interaction.
 
+
+## Menu hand (`runtime/hod1/src/menu-hand.ts`)
+
+The main-menu skeleton hand is **not** drawn at the Windows cursor. The game drains the DirectInput relative-mouse queue and integrates those deltas into its own counter (guest `0xD5A970` / `0xD5A974`, clamped to `0..637` x `0..477`), which restarts at `(5, 5)` whenever a menu opens. berrry's pointer is absolute, so the hand and the pointer only agree if the pointer was at `(5, 5)` when the menu appeared; otherwise the hand sits at a constant offset (for example `(-315, -235)` from a centred pointer) until an edge clamps it. Gameplay is unaffected because it aims through the absolute `GAMEBIOS` gun.
+
+`MenuHandSync.tick()` runs once per animation frame, reads the counter and the DirectInput queue out of guest memory (addresses of the one hash-verified `THOTD.EXE`, translated with the runtime's guest base), and feeds the missing difference back as one more relative delta so the game's clamp and its second copy of the position stay consistent. It follows these rules:
+
+- **The queue drains asynchronously.** The error is measured against where the hand *will be* once the still-queued deltas (real moves and earlier corrections alike) are integrated with the game's clamp, never against the lagging counter. A fast pointer move is therefore not corrected a second time, and a large jump (for example after an outer resize) cannot be turned into a clamped `(0, 0)`.
+- **Transient errors are ignored.** A record the game took off the queue but has not yet added to its counter looks like a short-lived error, so the same projected error must hold across a few frames (`CONFIRM_MS`) before it is trusted. The queue is read with a head check, and a torn read yields no correction.
+- **One correction at a time.** While a correction is in flight (the hand has not moved) no second one is queued; a game that never consumes them gets a bounded number of retries.
+- **`(0, 0)` is only the title screen until a menu hand has been seen.** After that it is a real position and is corrected like any other.
+- **Gameplay and P2 are untouched.** Nothing is queued while the play-state word (`0xD9F05C`) is `5`; P2 never touches the relative queue.
 ---
 
 ## Verification & Smoke Testing
