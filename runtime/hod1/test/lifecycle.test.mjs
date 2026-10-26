@@ -264,3 +264,32 @@ test('Hod1Runtime: load() configures hod1Gamebios, cdAudio track map, relativeMo
     env.restore();
   }
 });
+
+test('Hod1Runtime: setInput() maps P1 aim onto the letterboxed picture, not the whole berrry canvas', async () => {
+  const env = installDomStubs();
+  try {
+    const rt = new Hod1Runtime({ baseUrl: 'http://127.0.0.1:8095/berrry/' });
+    await rt.load(makeFakeFileList(), { audioContext: null });
+    // berrry's 960x686 canvas shows the 4:3 picture in x 22..937 (see renderer.getPresentedRectClient).
+    env.iframeWindow.wineShell.runningApps = [{
+      wine: { running: true, renderer: { getPresentedRectClient: () => ({ x: 22, y: 0, w: 915, h: 686 }) } },
+    }];
+    await rt.start();
+
+    rt.setInput(1, { aimX: Math.round(AIM_MAX * 0.25), aimY: 0, trigger: false, reload: false, start: false });
+    const move = env.screenEvents.at(-1);
+    assert.equal(move.type, 'mousemove');
+    // 0.25 of the picture, not 0.25 of the canvas (10 + 0.25 * 640 = 170 in the stub's canvas rect).
+    assert.ok(Math.abs(move.clientX - (22 + 0.25 * 915)) < 0.01, `clientX ${move.clientX}`);
+    assert.equal(move.clientY, 0);
+
+    // A runtime build without the helper keeps the old whole-canvas mapping.
+    env.iframeWindow.wineShell.runningApps = [{ wine: { running: true, renderer: {} } }];
+    rt.setInput(1, { aimX: Math.round(AIM_MAX * 0.5), aimY: Math.round(AIM_MAX * 0.5), trigger: false, reload: false, start: false });
+    assert.ok(Math.abs(env.screenEvents.at(-1).clientX - (10 + 0.5 * 640)) < 0.01);
+
+    await rt.stop();
+  } finally {
+    env.restore();
+  }
+});

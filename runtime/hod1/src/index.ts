@@ -1,3 +1,4 @@
+import { MenuHandSync, type MenuHandHost } from './menu-hand.js';
 import { collectGameFiles, verifyRequiredFiles, MAIN_EXE, Hod1LoadError, REQUIRED_FILES, type GameFile } from './files.js';
 import {
   AIM_MAX,
@@ -17,6 +18,8 @@ export const EMBED_APP_ID = 'hod1_local';
 
 const WIDTH = 640;
 const HEIGHT = 480;
+/** Preferred load address of THOTD.EXE; berrry maps guest virtual address v to GUEST_BASE + v - this. */
+const GUEST_IMAGE_BASE = 0x400000;
 const START_TIMEOUT_MS = 180_000;
 /** Consecutive 250ms polls with an inaccessible runtime frame before start() gives up (~2s). */
 const BLOCKED_FRAME_POLLS = 8;
@@ -42,9 +45,20 @@ interface WineAudioOutputApi {
   setMonitor?(on: boolean): void;
   onOutput?(cb: (out: { context: BaseAudioContext; node: AudioNode }) => void): () => void;
 }
-interface RunningApp { wine?: { running?: boolean } }
+/** The renderer members the menu-hand sync reads; all are berrry internals, so every one is optional. */
+interface BerrryRenderer {
+  _mouseX?: number;
+  _mouseY?: number;
+  wasmMemory?: { buffer: ArrayBufferLike };
+  /** The letterboxed picture inside the canvas, in the page's client CSS pixels. */
+  getPresentedRectClient?: () => { x: number; y: number; w: number; h: number } | null;
+  _queueDirectInputMouseEvent?: (memory: unknown, type: number, data: number) => unknown;
+  _signalDirectInputDevice?: (flags: number) => unknown;
+}
+interface RunningApp { wine?: { running?: boolean; memory?: { buffer: ArrayBufferLike }; renderer?: BerrryRenderer } }
 interface BerrryWindow extends Window {
   wineShell?: { runningApps?: RunningApp[]; stopAllApps?: () => unknown };
+  RegionMap?: { GUEST_BASE?: number; BASE?: { DI_MOUSE_INPUT_STATE?: number } };
   __wineDirectLaunch?: { launch?: { status?: string } };
   hod1Input?: Hod1Input;
   WineAudioOutput?: WineAudioOutputApi;
@@ -101,6 +115,7 @@ export class Hod1Runtime implements RuntimeAdapter {
   private lastP1MouseX = -1;
   private lastP1MouseY = -1;
   private lastP1MouseDown = false;
+  private readonly menuHand = new MenuHandSync(this.menuHandHost());
   private cancelWait: ((reason: Error) => void) | null = null;
   private disposed = false;
   private _info: RuntimeInfo = {
@@ -247,6 +262,7 @@ export class Hod1Runtime implements RuntimeAdapter {
     const tick = (): void => {
       this.raf = requestAnimationFrame(tick);
       this.mirror();
+      this.menuHand.tick(performance.now());
     };
     this.raf = requestAnimationFrame(tick);
   }
@@ -312,7 +328,13 @@ export class Hod1Runtime implements RuntimeAdapter {
       const win = this.win() as (BerrryWindow & typeof globalThis) | null;
       const canvas = win?.document?.getElementById('screen') as HTMLCanvasElement | null | undefined;
       if (win && canvas) {
-        const rect = canvas.getBoundingClientRect();
+        const canvasRect = canvas.getBoundingClientRect();
+        // berrry letterboxes the 4:3 picture inside its canvas, and the aim is a fraction of the
+        // picture, so map through the picture rectangle rather than the whole canvas.
+        const picture = this.guestApp()?.wine?.renderer?.getPresentedRectClient?.();
+        const rect = picture && picture.w > 0 && picture.h > 0
+          ? { left: picture.x, top: picture.y, width: picture.w, height: picture.h }
+          : canvasRect;
         const width = rect.width > 0 ? rect.width : (canvas.width || WIDTH);
         const height = rect.height > 0 ? rect.height : (canvas.height || HEIGHT);
         const clientX = rect.left + clampedX * width;
@@ -354,6 +376,7 @@ export class Hod1Runtime implements RuntimeAdapter {
           canvas.dispatchEvent(new MouseEventCtor('mouseup', upInit));
           win.dispatchEvent(new MouseEventCtor('mouseup', upInit));
         }
+        if (clampedX !== this.lastP1MouseX || clampedY !== this.lastP1MouseY) this.menuHand.noteMove(performance.now());
         this.lastP1MouseX = clampedX;
         this.lastP1MouseY = clampedY;
         this.lastP1MouseDown = primaryDown;
@@ -390,6 +413,48 @@ export class Hod1Runtime implements RuntimeAdapter {
     } catch {
       return null;
     }
+  }
+
+  private guestApp(): RunningApp | null {
+    return this.win()?.wineShell?.runningApps?.[0] ?? null;
+  }
+
+  /** Reads and nudges the guest through the page's own memory and renderer; each call is null/no-op until both exist. */
+  private menuHandHost(): MenuHandHost {
+    return {
+      readInt32: (va) => {
+        const buffer = this.guestApp()?.wine?.memory?.buffer;
+        const base = this.win()?.RegionMap?.GUEST_BASE;
+        if (!buffer || typeof base !== 'number') return null;
+        const offset = base + va - GUEST_IMAGE_BASE;
+        if (offset < 0 || offset + 4 > buffer.byteLength) return null;
+        return new DataView(buffer).getInt32(offset, true);
+      },
+      cursor: () => {
+        const r = this.guestApp()?.wine?.renderer;
+        return r && Number.isFinite(r._mouseX) && Number.isFinite(r._mouseY) ? { x: r._mouseX as number, y: r._mouseY as number } : null;
+      },
+      queue: (dx, dy) => {
+        const r = this.guestApp()?.wine?.renderer;
+        const memory = r?.wasmMemory ?? this.guestApp()?.wine?.memory;
+        const diBase = this.win()?.RegionMap?.BASE?.DI_MOUSE_INPUT_STATE;
+        if (!r?._queueDirectInputMouseEvent || !memory || typeof diBase !== 'number') return;
+        // Same steps as berrry's own handleMouseMove: the two GetDeviceState accumulators, then
+        // the ordered GetDeviceData records, then wake the device.
+        const words = new Int32Array(memory.buffer);
+        const index = diBase >>> 2;
+        const shared = typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer;
+        const add = (i: number, v: number): void => {
+          if (shared) Atomics.add(words, i, v | 0);
+          else words[i] = ((words[i] ?? 0) + (v | 0)) | 0;
+        };
+        if (dx) add(index, dx);
+        if (dy) add(index + 1, dy);
+        if (dx) r._queueDirectInputMouseEvent(memory, 5, dx | 0);
+        if (dy) r._queueDirectInputMouseEvent(memory, 6, dy | 0);
+        r._signalDirectInputDevice?.(2);
+      },
+    };
   }
 
   private guestRunning(): boolean {
@@ -561,6 +626,7 @@ export class Hod1Runtime implements RuntimeAdapter {
     this.lastP1MouseX = -1;
     this.lastP1MouseY = -1;
     this.lastP1MouseDown = false;
+    this.menuHand.reset();
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     if (this.statusTimer !== null) clearInterval(this.statusTimer);

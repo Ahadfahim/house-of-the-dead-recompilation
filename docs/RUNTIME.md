@@ -18,8 +18,10 @@ No proprietary game binaries, assets, configuration files, audio tracks, or scre
 | `runtime/berrry/tools/stage-bundle.cjs` | Stages `runtime/dist/berrry/`, `runtime/dist/hod1/`, and `runtime/dist/demo/` with `BUILD.json` provenance. |
 | `runtime/hod1/src/index.ts` | `Hod1Runtime` and `hod1RuntimeFactory()` implementing the Activity `RuntimeAdapter` contract. |
 | `runtime/hod1/src/files.ts` | Local folder indexing (`collectGameFiles`) and SHA-256 verification (`verifyRequiredFiles`). |
+| `runtime/hod1/src/menu-hand.ts` | `MenuHandSync`: keeps the main-menu skeleton hand on the P1 pointer (see "Menu hand" below). |
 | `runtime/hod1/src/types.ts` | Structural `RuntimeAdapter`, `PlayerInput`, `RuntimeSource`, and `RuntimeInfo` types. |
-| `runtime/hod1/test/lifecycle.test.mjs` | Node unit tests covering `start()` cancellation on `stop()`/`dispose()`, embedded app config, and P1/P2 input + menu mouse forwarding. |
+| `runtime/hod1/test/lifecycle.test.mjs` | Node unit tests covering `start()` cancellation on `stop()`/`dispose()`, embedded app config, and P1/P2 input + menu mouse forwarding and the letterboxed picture mapping. |
+| `runtime/hod1/test/menu-hand.test.mjs` | Node unit tests for `MenuHandSync` against a simulated clamped relative-mouse counter. |
 | `runtime/demo/` | Minimal static server (`serve.mjs`), demo host (`index.html`, `demo.js`), and Playwright Chrome smoke test (`smoke.mjs`). |
 
 ---
